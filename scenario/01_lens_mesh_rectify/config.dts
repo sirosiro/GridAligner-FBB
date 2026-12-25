@@ -1,0 +1,55 @@
+/dts-v1/;
+
+/ {
+    #address-cells = <1>;
+    #size-cells = <1>;
+    model = "gridaligner-fbb-lens-rectify";
+    compatible = "generic,fbb-vfpga";
+
+    /* Source Image Buffer (64x64 XRGB32 = 16 KiB) */
+    src_mem: memory@40000000 {
+        compatible = "generic-uio";
+        reg = <0x40000000 0x4000>;
+        label = "/dev/uio2";
+    };
+
+    /* GPIO Controller for Interactive Lab Mode */
+    gpio0: gpio@40004000 {
+        compatible = "xlnx,xps-gpio-1.00.a";
+        reg = <0x40004000 0x1000>;
+
+        gpio-controller;
+        #gpio-cells = <2>;
+        label = "/dev/uio1";
+    };
+
+    /* Xilinx AXI DMA IP Controller (PG021 Simple-Mode + AXI4-Stream RTL) */
+    axi_dma0: dma@40005000 {
+        compatible = "xlnx,axi-dma-1.00.a";
+        reg = <0x40005000 0x1000>;
+
+        interrupts = <6>;
+        label = "/dev/uio0";
+    };
+
+    /* UART Controller for Web Dashboard UART Console */
+    uart0: serial@40006000 {
+        compatible = "xlnx,xps-uart-1.00.a";
+        reg = <0x40006000 0x1000>;
+        label = "/dev/ttyPS0";
+    };
+
+    /* GridAligner Rectification Control Registers */
+    align_ctrl0: filter@40007000 {
+        compatible = "generic-uio";
+        reg = <0x40007000 0x1000>;
+        label = "/dev/uio4";
+    };
+
+    /* Destination Image Buffer (64x64 XRGB32 = 16 KiB) */
+    dst_mem: memory@40010000 {
+        compatible = "generic-uio";
+        reg = <0x40010000 0x4000>;
+        label = "/dev/uio3";
+    };
+};

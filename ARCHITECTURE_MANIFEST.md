@@ -1,0 +1,29 @@
+# ARCHITECTURE_MANIFEST: GridAligner-FBB
+
+## 1. 目的と位置づけ
+`GridAligner-FBB` は、[GridAligner](https://github.com/sirosiro/GridAligner) の幾何学画像補正パイプラインを、**FPGA-BoardlessBench (F-BB) 向けの独立プラグイン**（`PPA` / `DPPA`）として再設計したリポジトリです。  
+F-BB コア（`FPGA-BoardlessBench`）への具象名混入・改変はゼロを厳守します。
+
+## 2. 核となる設計原則
+1. **プラグイン完全隔離原則**: F-BB 本体には一切変更を加えず、`fbb plugin link /workspaces/GridAligner-FBB` 経由で外部接続する。
+2. **レンズ補正先行フロー (Lens-Correction-First)**: 常に Brown-Conrady 放射歪み補正（`k1`, `k2`, `k3`）を先に適用し、その結果に対して射影（キーストーン）・回転補正を行う。
+3. **絶対正規化座標系・固定小数点演算**: 座標は `[-1.0, +1.0]` 正規化空間を Q1.10 / Q1.16 固定小数点で表現し、除算・浮動小数点なしで Verilator RTL 化する。
+4. **高精度パラメータ（`1/10000` 相当）**: `k1, k2, k3` は Q1.16（`65536 = 1.0`）の符号付き 32bit レジスタで保持し、専用 DPPA ペイン（`ga-control-pane`）から `mmio:write` で直接操作する。
+5. **ステートレス RTL と検証可能性**: `vfpga_top.v` の出力は `main.c` の固定小数点リファレンスと全 4,096 ピクセルでビット完全一致することを回帰基準（Golden Verification）とする。
+
+## 3. レジスタマップ (`align_ctrl0 @ 0x40007000`)
+| オフセット | 名称 | 型 | 説明 |
+| :--- | :--- | :--- | :--- |
+| `0x00` | `K1_Q16` | `int32` | Brown-Conrady 2次係数 `k1` (`65536 = 1.0`) |
+| `0x04` | `K2_Q16` | `int32` | Brown-Conrady 4次係数 `k2` (`65536 = 1.0`) |
+| `0x08` | `K3_Q16` | `int32` | Brown-Conrady 6次係数 `k3` (`65536 = 1.0`) |
+| `0x0C` | `KS_X_Q12` | `int32` | 水平台形補正係数 (`4096 = 1.0`) |
+| `0x10` | `KS_Y_Q12` | `int32` | 垂直台形補正係数 (`4096 = 1.0`) |
+| `0x14` | `ROT_DEG` | `int32` | 回転角 (`-180..+180` 度) |
+| `0x18` | `FLAGS` | `uint32` | bit 0: 双線形補間有効 (`1`), bit 1: XOR クロスヘアガイド (`1`) |
+| `0x1C` | `FRAME_SEQ` | `uint32` | FW がフレーム処理完了後にインクリメントするカウンタ（RO 相当） |
+
+## 4. フェーズ計画
+- **Phase 1（現在）**: `k1/k2/k3` レンズ補正先行 → キーストーン・回転 → 双線形補間 & XOR ガイド RTL + 独立シナリオ + DPPA 精密スライダーペイン。
+- **Phase 2（予定）**: 制御点グリッド（`N×M` メッシュ）ドラッグ操作 & 物理座標同期（Lens-Mesh Sync）の DPPA 統合。
+- **Phase 3（予定）**: PS 側 Python ヘルパーによるチェッカーボード自動検出・Smooth Warp 最適化。

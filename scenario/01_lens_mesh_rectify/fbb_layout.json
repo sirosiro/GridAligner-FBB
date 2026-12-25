@@ -1,0 +1,142 @@
+{
+    "grid": {
+        "root": {
+            "type": "branch",
+            "data": [
+                {
+                    "type": "branch",
+                    "data": [
+                        {
+                            "type": "leaf",
+                            "data": {
+                                "views": ["registerMonitor"],
+                                "activeView": "registerMonitor",
+                                "id": "2"
+                            },
+                            "size": 420
+                        },
+                        {
+                            "type": "leaf",
+                            "data": {
+                                "views": ["gpioPanel"],
+                                "activeView": "gpioPanel",
+                                "id": "3"
+                            },
+                            "size": 260
+                        },
+                        {
+                            "type": "leaf",
+                            "data": {
+                                "views": ["registerTracer"],
+                                "activeView": "registerTracer",
+                                "id": "4"
+                            },
+                            "size": 368
+                        }
+                    ],
+                    "size": 390
+                },
+                {
+                    "type": "branch",
+                    "data": [
+                        {
+                            "type": "leaf",
+                            "data": {
+                                "views": ["hdmiOutput"],
+                                "activeView": "hdmiOutput",
+                                "id": "5"
+                            },
+                            "size": 580
+                        },
+                        {
+                            "type": "leaf",
+                            "data": {
+                                "views": ["uartTerminal_uart0"],
+                                "activeView": "uartTerminal_uart0",
+                                "id": "1"
+                            },
+                            "size": 468
+                        }
+                    ],
+                    "size": 820
+                },
+                {
+                    "type": "branch",
+                    "data": [
+                        {
+                            "type": "leaf",
+                            "data": {
+                                "views": ["ga-control-pane"],
+                                "activeView": "ga-control-pane",
+                                "id": "7"
+                            },
+                            "size": 620
+                        },
+                        {
+                            "type": "leaf",
+                            "data": {
+                                "views": ["dtsVisualizer"],
+                                "activeView": "dtsVisualizer",
+                                "id": "6"
+                            },
+                            "size": 428
+                        }
+                    ],
+                    "size": 505
+                }
+            ],
+            "size": 1048
+        },
+        "width": 1715,
+        "height": 1048,
+        "orientation": "HORIZONTAL"
+    },
+    "panels": {
+        "registerMonitor": {
+            "id": "registerMonitor",
+            "contentComponent": "registerMonitor",
+            "title": "Registers",
+            "params": { "_componentName": "registerMonitor" }
+        },
+        "gpioPanel": {
+            "id": "gpioPanel",
+            "contentComponent": "gpioPanel",
+            "title": "GPIO / Pin Array",
+            "params": { "_componentName": "gpioPanel" }
+        },
+        "registerTracer": {
+            "id": "registerTracer",
+            "contentComponent": "registerTracer",
+            "title": "Tracer",
+            "params": { "_componentName": "registerTracer" }
+        },
+        "hdmiOutput": {
+            "id": "hdmiOutput",
+            "contentComponent": "hdmiOutput",
+            "title": "HDMI Output (Before / After)",
+            "params": { "_componentName": "hdmiOutput" }
+        },
+        "uartTerminal_uart0": {
+            "id": "uartTerminal_uart0",
+            "contentComponent": "uartTerminal",
+            "params": {
+                "deviceName": "uart0",
+                "_componentName": "uartTerminal"
+            },
+            "title": "UART: uart0"
+        },
+        "ga-control-pane": {
+            "id": "ga-control-pane",
+            "contentComponent": "ga-control-pane",
+            "title": "GridAligner Controls",
+            "params": { "_componentName": "ga-control-pane" }
+        },
+        "dtsVisualizer": {
+            "id": "dtsVisualizer",
+            "contentComponent": "dtsVisualizer",
+            "title": "DTS Visualizer & AI",
+            "params": { "_componentName": "dtsVisualizer" }
+        }
+    },
+    "activeGroup": "5"
+}

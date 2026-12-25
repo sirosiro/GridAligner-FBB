@@ -1,0 +1,14 @@
+/dts-v1/;
+/include/ "config.dts"
+
+&gpio0 {
+    registers = "GPIO_DATA @ 0x00, GPIO_TRI @ 0x04";
+};
+
+&axi_dma0 {
+    registers = "MM2S_DMACR @ 0x00, MM2S_DMASR @ 0x04, MM2S_SA @ 0x18, MM2S_LENGTH @ 0x28, S2MM_DMACR @ 0x30, S2MM_DMASR @ 0x34, S2MM_DA @ 0x48, S2MM_LENGTH @ 0x58";
+};
+
+&align_ctrl0 {
+    registers = "K1_Q16 @ 0x00, K2_Q16 @ 0x04, K3_Q16 @ 0x08, KS_X_Q12 @ 0x0C, KS_Y_Q12 @ 0x10, ROT_DEG @ 0x14, FLAGS @ 0x18, FRAME_SEQ @ 0x1C";
+};

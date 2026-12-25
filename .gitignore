@@ -1,0 +1,15 @@
+build/
+bin/
+obj_dir/
+*.log
+*.vcd
+*.bmp
+*.tmp
+__pycache__/
+.cache/
+test_bin
+controller.log
+simulator.log
+vfpga_sim
+libfpgashim.so
+compile_commands.json
