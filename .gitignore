@@ -1,15 +1,27 @@
 build/
 bin/
 obj_dir/
-*.log
+*.o
+*.a
+*.so
 *.vcd
+*.fst
 *.bmp
 *.tmp
+*.log
+.vscode/
+.DS_Store
+
 __pycache__/
-.cache/
+*.py[cod]
 test_bin
-controller.log
-simulator.log
 vfpga_sim
 libfpgashim.so
+
+# Generated debug artifacts
+scenario/*/.gdbinit
+scenario/*/fbb_gdb.py
+
+# Language Server (clangd)
+.cache/
 compile_commands.json

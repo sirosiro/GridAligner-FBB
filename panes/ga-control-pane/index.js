@@ -1,4 +1,4 @@
-// @intent:responsibility GridAligner-FBB DPPA control pane (k1/k2/k3 Q1.16, keystone, rotation, bilinear, XOR guide)
+// @intent:responsibility GridAligner-FBB DPPA control pane (k1/k2/k3 Q1.16, keystone, rotation, RGB, sharpness, mosaic, bilinear, XOR guide)
 export const minApiVersion = 1;
 
 const Q16 = 65536;
@@ -39,8 +39,13 @@ export default function GridAlignerControlPane() {
   const [ksY, setKsY] = useState(0);
   const [rot, setRot] = useState(0);
   const [flags, setFlags] = useState(1);
+  const [offR, setOffR] = useState(0);
+  const [offG, setOffG] = useState(0);
+  const [offB, setOffB] = useState(0);
+  const [sharp, setSharp] = useState(0);
+  const [mosaic, setMosaic] = useState(0);
 
-  // Keep UI synchronized with backend SHM registers (Single Source of Truth on reload)
+  // Keep UI synchronized with backend SHM registers (Single Source of Truth on reload & Time-Travel)
   useEffect(() => {
     if (!alignRegs || Object.keys(alignRegs).length === 0) return;
     setK1(Number((readSigned32(alignRegs, 'K1_Q16', 0) / Q16).toFixed(4)));
@@ -50,6 +55,11 @@ export default function GridAlignerControlPane() {
     setKsY(Number((readSigned32(alignRegs, 'KS_Y_Q12', 0) / Q12).toFixed(3)));
     setRot(readSigned32(alignRegs, 'ROT_DEG', 0));
     setFlags(readSigned32(alignRegs, 'FLAGS', 1) >>> 0);
+    setOffR(readSigned32(alignRegs, 'OFFSET_R', 0));
+    setOffG(readSigned32(alignRegs, 'OFFSET_G', 0));
+    setOffB(readSigned32(alignRegs, 'OFFSET_B', 0));
+    setSharp(readSigned32(alignRegs, 'SHARPNESS', 0));
+    setMosaic(readSigned32(alignRegs, 'MOSAIC', 0) >>> 0);
   }, [
     alignRegs.K1_Q16?.decimal,
     alignRegs.K2_Q16?.decimal,
@@ -57,7 +67,12 @@ export default function GridAlignerControlPane() {
     alignRegs.KS_X_Q12?.decimal,
     alignRegs.KS_Y_Q12?.decimal,
     alignRegs.ROT_DEG?.decimal,
-    alignRegs.FLAGS?.decimal
+    alignRegs.FLAGS?.decimal,
+    alignRegs.OFFSET_R?.decimal,
+    alignRegs.OFFSET_G?.decimal,
+    alignRegs.OFFSET_B?.decimal,
+    alignRegs.SHARPNESS?.decimal,
+    alignRegs.MOSAIC?.decimal
   ]);
 
   const writeRegs = (regObj) => {
@@ -74,6 +89,7 @@ export default function GridAlignerControlPane() {
 
   const handleReset = () => {
     setK1(0); setK2(0); setK3(0); setKsX(0); setKsY(0); setRot(0); setFlags(1);
+    setOffR(0); setOffG(0); setOffB(0); setSharp(0); setMosaic(0);
     writeRegs({
       K1_Q16: 0,
       K2_Q16: 0,
@@ -81,7 +97,12 @@ export default function GridAlignerControlPane() {
       KS_X_Q12: 0,
       KS_Y_Q12: 0,
       ROT_DEG: 0,
-      FLAGS: 1
+      FLAGS: 1,
+      OFFSET_R: 0,
+      OFFSET_G: 0,
+      OFFSET_B: 0,
+      SHARPNESS: 0,
+      MOSAIC: 0
     });
   };
 
@@ -89,7 +110,7 @@ export default function GridAlignerControlPane() {
     React.createElement('div', {
       style: {
         backgroundColor: '#0f172a',
-        padding: '7px 10px',
+        padding: '6px 10px',
         borderRadius: '5px',
         border: '1px solid #334155',
         display: 'flex',
@@ -119,6 +140,7 @@ export default function GridAlignerControlPane() {
 
   const bilinearOn = (flags & 1) !== 0;
   const xorGuideOn = (flags & 2) !== 0;
+  const mosaicLabel = mosaic === 0 ? ' (OFF)' : ` (${1 << mosaic}x${1 << mosaic})`;
 
   return React.createElement('div', {
     style: {
@@ -164,10 +186,10 @@ export default function GridAlignerControlPane() {
       style: {
         flex: 1,
         overflowY: 'auto',
-        padding: '10px',
+        padding: '8px 10px',
         display: 'flex',
         flexDirection: 'column',
-        gap: '8px'
+        gap: '6px'
       }
     },
       renderSlider('k1 (Radial 2nd Order)', k1, -0.5, 0.5, 0.0001, '', (v) => { setK1(v); writeReg('K1_Q16', Math.round(v * Q16)); }, 4),
@@ -176,6 +198,11 @@ export default function GridAlignerControlPane() {
       renderSlider('Keystone X', ksX, -0.6, 0.6, 0.005, '', (v) => { setKsX(v); writeReg('KS_X_Q12', Math.round(v * Q12)); }, 3),
       renderSlider('Keystone Y', ksY, -0.6, 0.6, 0.005, '', (v) => { setKsY(v); writeReg('KS_Y_Q12', Math.round(v * Q12)); }, 3),
       renderSlider('Rotation', rot, -180, 180, 1, '°', (v) => { setRot(v); writeReg('ROT_DEG', Math.round(v)); }, 0),
+      renderSlider('RGB Offset R', offR, -128, 127, 1, '', (v) => { setOffR(v); writeReg('OFFSET_R', Math.round(v)); }, 0),
+      renderSlider('RGB Offset G', offG, -128, 127, 1, '', (v) => { setOffG(v); writeReg('OFFSET_G', Math.round(v)); }, 0),
+      renderSlider('RGB Offset B', offB, -128, 127, 1, '', (v) => { setOffB(v); writeReg('OFFSET_B', Math.round(v)); }, 0),
+      renderSlider('Sharpness / Blur', sharp, -16, 48, 1, '', (v) => { setSharp(v); writeReg('SHARPNESS', Math.round(v)); }, 0),
+      renderSlider('Mosaic', mosaic, 0, 4, 1, mosaicLabel, (v) => { setMosaic(v); writeReg('MOSAIC', Math.round(v)); }, 0),
       React.createElement('div', { style: { display: 'flex', gap: '8px', marginTop: '4px' } },
         React.createElement('button', {
           type: 'button',

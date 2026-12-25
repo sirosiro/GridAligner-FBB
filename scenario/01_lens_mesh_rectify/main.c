@@ -35,6 +35,11 @@
 #define CTRL_ROT_DEG   0x14u
 #define CTRL_FLAGS     0x18u
 #define CTRL_FRAME_SEQ 0x1Cu
+#define CTRL_OFFSET_R  0x20u
+#define CTRL_OFFSET_G  0x24u
+#define CTRL_OFFSET_B  0x28u
+#define CTRL_SHARPNESS 0x2Cu
+#define CTRL_MOSAIC    0x30u
 
 #define FLAG_BILINEAR  (1u << 0)
 #define FLAG_XOR_GUIDE (1u << 1)
@@ -76,6 +81,11 @@ typedef struct {
     int32_t  ks_y_q12;
     int32_t  rot_deg;
     uint32_t flags;
+    int32_t  off_r;
+    int32_t  off_g;
+    int32_t  off_b;
+    int32_t  sharpness;
+    uint32_t mosaic;
 } AlignParams;
 
 static volatile bool g_running = true;
@@ -126,6 +136,22 @@ static uint8_t bilerp_ch(uint8_t c00, uint8_t c10, uint8_t c01, uint8_t c11, uin
     return (uint8_t)(((top_v * w_nfv) + (bot_v * w_fv)) >> 16);
 }
 
+static uint8_t sharp_ch(uint8_t c, uint8_t l, uint8_t r, uint8_t u, uint8_t d, int32_t gain) {
+    int32_t avg4 = ((int32_t)l + (int32_t)r + (int32_t)u + (int32_t)d) >> 2;
+    int32_t diff = (int32_t)c - avg4;
+    int32_t out_v = (int32_t)c + ((gain * diff) >> 4);
+    if (out_v < 0) return 0u;
+    if (out_v > 255) return 255u;
+    return (uint8_t)out_v;
+}
+
+static uint8_t add_signed_ch(uint8_t c, int32_t off_s) {
+    int32_t out_v = (int32_t)c + off_s;
+    if (out_v < 0) return 0u;
+    if (out_v > 255) return 255u;
+    return (uint8_t)out_v;
+}
+
 /* Exact fixed-point reference matching vfpga_top.v (Lens-Correction-First) */
 static uint32_t expected_rectify_pixel(const volatile uint32_t *src, int x, int y, const AlignParams *p) {
     int64_t nx0 = (int64_t)(x - 32) * 32;
@@ -163,50 +189,83 @@ static uint32_t expected_rectify_pixel(const volatile uint32_t *src, int x, int 
     uint8_t fv = (uint8_t)(v_q8 & 0xFF);
 
     bool in_bounds = (u0_s >= 0 && u0_s < IMG_W && v0_s >= 0 && v0_s < IMG_H);
+    uint32_t m_mask = (p->mosaic == 0u) ? 0x3Fu :
+                      (p->mosaic == 1u) ? 0x3Eu :
+                      (p->mosaic == 2u) ? 0x3Cu :
+                      (p->mosaic == 3u) ? 0x38u : 0x30u;
+    int u0 = (int)((uint32_t)u0_s & m_mask);
+    int v0 = (int)((uint32_t)v0_s & m_mask);
+    int u1 = (u0 == 63) ? 63 : (u0 + 1);
+    int v1 = (v0 == 63) ? 63 : (v0 + 1);
+    int nu_l = (u0 == 0) ? 0 : (u0 - 1);
+    int nv_u = (v0 == 0) ? 0 : (v0 - 1);
+
     uint32_t p00 = OOB_PIXEL, p10 = OOB_PIXEL, p01 = OOB_PIXEL, p11 = OOB_PIXEL;
+    uint32_t px_l = OOB_PIXEL, px_u = OOB_PIXEL;
     if (in_bounds) {
-        int u0 = (int)u0_s;
-        int v0 = (int)v0_s;
-        int u1 = (u0 == 63) ? 63 : (u0 + 1);
-        int v1 = (v0 == 63) ? 63 : (v0 + 1);
         p00 = src[v0 * IMG_W + u0];
         p10 = src[v0 * IMG_W + u1];
         p01 = src[v1 * IMG_W + u0];
         p11 = src[v1 * IMG_W + u1];
+        px_l = src[v0 * IMG_W + nu_l];
+        px_u = src[nv_u * IMG_W + u0];
     }
 
     uint32_t interp_px = p00;
-    if (p->flags & FLAG_BILINEAR) {
+    if ((p->flags & FLAG_BILINEAR) && p->mosaic == 0u) {
         uint8_t rr = bilerp_ch((p00 >> 16) & 0xFFu, (p10 >> 16) & 0xFFu, (p01 >> 16) & 0xFFu, (p11 >> 16) & 0xFFu, fu, fv);
         uint8_t gg = bilerp_ch((p00 >> 8) & 0xFFu,  (p10 >> 8) & 0xFFu,  (p01 >> 8) & 0xFFu,  (p11 >> 8) & 0xFFu,  fu, fv);
         uint8_t bb = bilerp_ch(p00 & 0xFFu,         p10 & 0xFFu,         p01 & 0xFFu,         p11 & 0xFFu,         fu, fv);
         interp_px = (p00 & 0xFF000000u) | ((uint32_t)rr << 16) | ((uint32_t)gg << 8) | bb;
     }
 
-    if ((p->flags & FLAG_XOR_GUIDE) && (x == 32 || y == 32)) {
-        interp_px = (interp_px & 0xFF000000u) | ((interp_px & 0x00FFFFFFu) ^ 0x00FFFFFFu);
+    uint32_t sharp_px = interp_px;
+    if (in_bounds && p->sharpness != 0) {
+        uint8_t rr = sharp_ch((interp_px >> 16) & 0xFFu, (px_l >> 16) & 0xFFu, (p10 >> 16) & 0xFFu, (px_u >> 16) & 0xFFu, (p01 >> 16) & 0xFFu, p->sharpness);
+        uint8_t gg = sharp_ch((interp_px >> 8) & 0xFFu,  (px_l >> 8) & 0xFFu,  (p10 >> 8) & 0xFFu,  (px_u >> 8) & 0xFFu,  (p01 >> 8) & 0xFFu,  p->sharpness);
+        uint8_t bb = sharp_ch(interp_px & 0xFFu,         px_l & 0xFFu,         p10 & 0xFFu,         px_u & 0xFFu,         p01 & 0xFFu,         p->sharpness);
+        sharp_px = (interp_px & 0xFF000000u) | ((uint32_t)rr << 16) | ((uint32_t)gg << 8) | bb;
     }
-    return interp_px;
+
+    uint32_t rgb_px = (sharp_px & 0xFF000000u) |
+                      ((uint32_t)add_signed_ch((sharp_px >> 16) & 0xFFu, p->off_r) << 16) |
+                      ((uint32_t)add_signed_ch((sharp_px >> 8) & 0xFFu,  p->off_g) << 8)  |
+                      ((uint32_t)add_signed_ch(sharp_px & 0xFFu,         p->off_b));
+
+    if ((p->flags & FLAG_XOR_GUIDE) && (x == 32 || y == 32)) {
+        rgb_px = (rgb_px & 0xFF000000u) | ((rgb_px & 0x00FFFFFFu) ^ 0x00FFFFFFu);
+    }
+    return rgb_px;
 }
 
 static void read_align_params(volatile uint32_t *ctrl, AlignParams *p) {
-    p->k1_q16   = (int32_t)mmio_read(ctrl, CTRL_K1_Q16);
-    p->k2_q16   = (int32_t)mmio_read(ctrl, CTRL_K2_Q16);
-    p->k3_q16   = (int32_t)mmio_read(ctrl, CTRL_K3_Q16);
-    p->ks_x_q12 = (int32_t)mmio_read(ctrl, CTRL_KS_X_Q12);
-    p->ks_y_q12 = (int32_t)mmio_read(ctrl, CTRL_KS_Y_Q12);
-    p->rot_deg  = (int32_t)mmio_read(ctrl, CTRL_ROT_DEG);
-    p->flags    = mmio_read(ctrl, CTRL_FLAGS);
+    p->k1_q16    = (int32_t)mmio_read(ctrl, CTRL_K1_Q16);
+    p->k2_q16    = (int32_t)mmio_read(ctrl, CTRL_K2_Q16);
+    p->k3_q16    = (int32_t)mmio_read(ctrl, CTRL_K3_Q16);
+    p->ks_x_q12  = (int32_t)mmio_read(ctrl, CTRL_KS_X_Q12);
+    p->ks_y_q12  = (int32_t)mmio_read(ctrl, CTRL_KS_Y_Q12);
+    p->rot_deg   = (int32_t)mmio_read(ctrl, CTRL_ROT_DEG);
+    p->flags     = mmio_read(ctrl, CTRL_FLAGS);
+    p->off_r     = (int32_t)mmio_read(ctrl, CTRL_OFFSET_R);
+    p->off_g     = (int32_t)mmio_read(ctrl, CTRL_OFFSET_G);
+    p->off_b     = (int32_t)mmio_read(ctrl, CTRL_OFFSET_B);
+    p->sharpness = (int32_t)mmio_read(ctrl, CTRL_SHARPNESS);
+    p->mosaic    = mmio_read(ctrl, CTRL_MOSAIC) & 0x7u;
 }
 
 static void write_align_params(volatile uint32_t *ctrl, const AlignParams *p) {
-    mmio_write(ctrl, CTRL_K1_Q16,   (uint32_t)p->k1_q16);
-    mmio_write(ctrl, CTRL_K2_Q16,   (uint32_t)p->k2_q16);
-    mmio_write(ctrl, CTRL_K3_Q16,   (uint32_t)p->k3_q16);
-    mmio_write(ctrl, CTRL_KS_X_Q12, (uint32_t)p->ks_x_q12);
-    mmio_write(ctrl, CTRL_KS_Y_Q12, (uint32_t)p->ks_y_q12);
-    mmio_write(ctrl, CTRL_ROT_DEG,  (uint32_t)p->rot_deg);
-    mmio_write(ctrl, CTRL_FLAGS,    p->flags);
+    mmio_write(ctrl, CTRL_K1_Q16,    (uint32_t)p->k1_q16);
+    mmio_write(ctrl, CTRL_K2_Q16,    (uint32_t)p->k2_q16);
+    mmio_write(ctrl, CTRL_K3_Q16,    (uint32_t)p->k3_q16);
+    mmio_write(ctrl, CTRL_KS_X_Q12,  (uint32_t)p->ks_x_q12);
+    mmio_write(ctrl, CTRL_KS_Y_Q12,  (uint32_t)p->ks_y_q12);
+    mmio_write(ctrl, CTRL_ROT_DEG,   (uint32_t)p->rot_deg);
+    mmio_write(ctrl, CTRL_FLAGS,     p->flags);
+    mmio_write(ctrl, CTRL_OFFSET_R,  (uint32_t)p->off_r);
+    mmio_write(ctrl, CTRL_OFFSET_G,  (uint32_t)p->off_g);
+    mmio_write(ctrl, CTRL_OFFSET_B,  (uint32_t)p->off_b);
+    mmio_write(ctrl, CTRL_SHARPNESS, (uint32_t)p->sharpness);
+    mmio_write(ctrl, CTRL_MOSAIC,    p->mosaic > 4u ? 4u : p->mosaic);
     usleep(8000);
 }
 
@@ -214,7 +273,9 @@ static bool params_equal(const AlignParams *a, const AlignParams *b) {
     return a->k1_q16 == b->k1_q16 && a->k2_q16 == b->k2_q16 &&
            a->k3_q16 == b->k3_q16 && a->ks_x_q12 == b->ks_x_q12 &&
            a->ks_y_q12 == b->ks_y_q12 && a->rot_deg == b->rot_deg &&
-           a->flags == b->flags;
+           a->flags == b->flags && a->off_r == b->off_r &&
+           a->off_g == b->off_g && a->off_b == b->off_b &&
+           a->sharpness == b->sharpness && a->mosaic == b->mosaic;
 }
 
 static void generate_checker_grid_image(volatile uint32_t *src_buf) {
@@ -304,8 +365,11 @@ static int write_hdmi_bmp(const volatile uint32_t *src_buf, const volatile uint3
 static int axi_dma_soft_reset(volatile uint32_t *dma) {
     mmio_write(dma, MM2S_DMACR, DMACR_RESET);
     for (int i = 0; i < 200; i++) {
+        uint32_t mm2s_sr = mmio_read(dma, MM2S_DMASR);
+        uint32_t s2mm_sr = mmio_read(dma, S2MM_DMASR);
         if (((mmio_read(dma, MM2S_DMACR) | mmio_read(dma, S2MM_DMACR)) & DMACR_RESET) == 0 &&
-            (mmio_read(dma, MM2S_DMASR) & DMASR_IDLE) && (mmio_read(dma, S2MM_DMASR) & DMASR_IDLE)) {
+            (mm2s_sr & DMASR_IDLE) && (s2mm_sr & DMASR_IDLE) &&
+            ((mm2s_sr | s2mm_sr) & (DMASR_IRQ_MASK | DMASR_ERR_MASK)) == 0) {
             return 0;
         }
         usleep(1000);
@@ -479,14 +543,15 @@ int main(int argc, char **argv) {
     int uio_fd = open("/dev/uio0", O_RDWR);
     mmio_write(gpio, 0x04u, 0xFFFFFFFFu); /* All GPIO pins as inputs */
 
-    const AlignParams t1 = { 0, 0, 0, 0, 0, 0, FLAG_BILINEAR };
-    const AlignParams t2 = { 16384, -4096, 1024, 0, 0, 0, FLAG_BILINEAR }; /* k1=+0.25, k2=-0.0625, k3=+0.0156 */
-    const AlignParams t3 = { 13107, 0, 0, 614, -410, 18, FLAG_BILINEAR };   /* Lens-First + KS + rot=18 */
-    const AlignParams t5 = { 13107, 0, 0, 0, 0, 0, FLAG_BILINEAR | FLAG_XOR_GUIDE };
+    const AlignParams t1 = { 0, 0, 0, 0, 0, 0, FLAG_BILINEAR, 0, 0, 0, 0, 0u };
+    const AlignParams t2 = { 16384, -4096, 1024, 0, 0, 0, FLAG_BILINEAR, 0, 0, 0, 0, 0u }; /* k1=+0.25, k2=-0.0625, k3=+0.0156 */
+    const AlignParams t3 = { 13107, 0, 0, 614, -410, 18, FLAG_BILINEAR, 0, 0, 0, 0, 0u };   /* Lens-First + KS + rot=18 */
+    const AlignParams t5 = { 13107, 0, 0, 0, 0, 0, FLAG_BILINEAR | FLAG_XOR_GUIDE, 0, 0, 0, 0, 0u };
+    const AlignParams t6 = { 13107, 0, 0, 0, 0, 0, FLAG_BILINEAR | FLAG_XOR_GUIDE, 32, -16, 12, 32, 1u }; /* RGB + Sharp + 2x2 Mosaic */
 
     printf("============================================================\n");
     printf("  GridAligner-FBB: 01_lens_mesh_rectify\n");
-    printf("  Brown-Conrady (k1/k2/k3) -> Keystone -> Rot -> Bilinear\n");
+    printf("  k1/k2/k3 -> Keystone -> Rot -> Mosaic -> Bilerp -> Sharp -> RGB\n");
     printf("============================================================\n");
 
     int exit_code = 0;
@@ -497,6 +562,7 @@ int main(int argc, char **argv) {
         ok &= test_case("[Test 3] Lens-First + Keystone X/Y + Rotation (Bilinear)...", dma, ctrl, src, dst, &t3);
         ok &= test_irq_and_errors(dma, dst, uio_fd);
         ok &= test_case("[Test 5] XOR Crosshair Guide Overlay (FLAGS[1]=1)...", dma, ctrl, src, dst, &t5);
+        ok &= test_case("[Test 6] RGB Offset + Sharpness (+32) + Mosaic (2x2)...", dma, ctrl, src, dst, &t6);
         printf("\nSummary: %s\n", ok ? "ALL TESTS PASSED" : "ONE OR MORE TESTS FAILED");
         exit_code = ok ? 0 : 1;
     } else {
@@ -507,8 +573,8 @@ int main(int argc, char **argv) {
         uint32_t prev_gpio = mmio_read(gpio, 0x00u);
 
         printf("\nInteractive Lab Ready:\n");
-        printf("  DPPA Pane : GridAligner Controls (k1/k2/k3, Keystone, Rot, Bilinear, XOR)\n");
-        printf("  GPIO B0..B4 : Run Test 1..5\n");
+        printf("  DPPA Pane   : GridAligner Controls (k1/k2/k3, KS, Rot, RGB, Sharp, Mosaic, Bilinear, XOR)\n");
+        printf("  GPIO B0..B5 : Run Test 1..6\n");
 
         while (g_running) {
             uint32_t cur_g = mmio_read(gpio, 0x00u);
@@ -520,6 +586,7 @@ int main(int argc, char **argv) {
             if (rising & (1u << 2)) (void)test_case("[Test 3] Lens-First + Keystone + Rot...", dma, ctrl, src, dst, &t3);
             if (rising & (1u << 3)) (void)test_irq_and_errors(dma, dst, uio_fd);
             if (rising & (1u << 4)) (void)test_case("[Test 5] XOR Crosshair Guide...", dma, ctrl, src, dst, &t5);
+            if (rising & (1u << 5)) (void)test_case("[Test 6] RGB + Sharpness + Mosaic...", dma, ctrl, src, dst, &t6);
 
             AlignParams cur_p;
             read_align_params(ctrl, &cur_p);
@@ -528,9 +595,10 @@ int main(int argc, char **argv) {
                 usleep(5000); /* Let sim_main latch updated registers */
                 uint32_t mm = 0;
                 if (run_rectify_frame(dma, ctrl, src, dst, &mm)) {
-                    printf("[RTL Update] k1=%.4f k2=%.4f k3=%.4f ks=(%.3f,%.3f) rot=%d flags=0x%X\n",
+                    printf("[RTL Update] k1=%.4f k2=%.4f k3=%.4f ks=(%.3f,%.3f) rot=%d rgb=(%+d,%+d,%+d) sh=%d mos=%u flags=0x%X\n",
                            cur_p.k1_q16 / 65536.0, cur_p.k2_q16 / 65536.0, cur_p.k3_q16 / 65536.0,
-                           cur_p.ks_x_q12 / 4096.0, cur_p.ks_y_q12 / 4096.0, cur_p.rot_deg, cur_p.flags);
+                           cur_p.ks_x_q12 / 4096.0, cur_p.ks_y_q12 / 4096.0, cur_p.rot_deg,
+                           cur_p.off_r, cur_p.off_g, cur_p.off_b, cur_p.sharpness, cur_p.mosaic, cur_p.flags);
                 } else {
                     printf("[RTL Update] FAIL (mismatches=%u)\n", mm);
                 }

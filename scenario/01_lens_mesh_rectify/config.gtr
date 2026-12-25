@@ -10,5 +10,5 @@
 };
 
 &align_ctrl0 {
-    registers = "K1_Q16 @ 0x00, K2_Q16 @ 0x04, K3_Q16 @ 0x08, KS_X_Q12 @ 0x0C, KS_Y_Q12 @ 0x10, ROT_DEG @ 0x14, FLAGS @ 0x18, FRAME_SEQ @ 0x1C";
+    registers = "K1_Q16 @ 0x00, K2_Q16 @ 0x04, K3_Q16 @ 0x08, KS_X_Q12 @ 0x0C, KS_Y_Q12 @ 0x10, ROT_DEG @ 0x14, FLAGS @ 0x18, FRAME_SEQ @ 0x1C, OFFSET_R @ 0x20, OFFSET_G @ 0x24, OFFSET_B @ 0x28, SHARPNESS @ 0x2C, MOSAIC @ 0x30";
 };

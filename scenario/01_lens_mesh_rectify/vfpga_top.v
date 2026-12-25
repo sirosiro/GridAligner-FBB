@@ -1,5 +1,5 @@
 // vfpga_top.v - GridAligner-FBB Lens-Correction-First AXI4-Stream RTL IP
-// Pipeline: Brown-Conrady (k1, k2, k3 Q1.16) -> Projective Keystone -> Rotation -> Bilinear -> XOR Guide
+// Pipeline: Brown-Conrady (k1, k2, k3 Q1.16) -> Keystone -> Rotation -> Mosaic -> Bilinear -> Sharpness -> RGB -> XOR Guide
 module vfpga_top (
     input  wire        clk,
     input  wire        rst_n,
@@ -31,7 +31,14 @@ module vfpga_top (
     reg signed [31:0] reg_ks_x_q12;
     reg signed [31:0] reg_ks_y_q12;
     reg signed [31:0] reg_rot_deg;
-    reg        [31:0] reg_flags; // bit 0: bilinear enable, bit 1: XOR crosshair guide
+    reg        [31:0] reg_flags;     // bit 0: bilinear enable, bit 1: XOR crosshair guide
+    reg signed [31:0] reg_off_r;     // -128..+127
+    reg signed [31:0] reg_off_g;     // -128..+127
+    reg signed [31:0] reg_off_b;     // -128..+127
+    reg signed [31:0] reg_sharpness; // -16 (blur)..0..+48 (sharpen)
+    reg        [2:0]  reg_mosaic;    // 0 (1x1)..4 (16x16)
+
+    wire [2:0] clamped_mosaic = (w_data > 32'd4) ? 3'd4 : w_data[2:0];
 
     always @(*) begin
         case (addr)
@@ -42,6 +49,11 @@ module vfpga_top (
             32'h40007010: r_data = reg_ks_y_q12;
             32'h40007014: r_data = reg_rot_deg;
             32'h40007018: r_data = reg_flags;
+            32'h40007020: r_data = reg_off_r;
+            32'h40007024: r_data = reg_off_g;
+            32'h40007028: r_data = reg_off_b;
+            32'h4000702C: r_data = reg_sharpness;
+            32'h40007030: r_data = {29'd0, reg_mosaic};
             default:      r_data = 32'hdeadbeef;
         endcase
     end
@@ -111,6 +123,35 @@ module vfpga_top (
         end
     endfunction
 
+    function automatic [7:0] sharp_ch(
+        input [7:0] c, input [7:0] l, input [7:0] r, input [7:0] u, input [7:0] d,
+        input signed [31:0] gain
+    );
+        reg [9:0]         sum4;
+        reg signed [31:0] c_s, avg4, diff, out_v;
+        begin
+            sum4  = ({2'b00, l} + {2'b00, r} + {2'b00, u} + {2'b00, d}) >> 2;
+            c_s   = {24'd0, c};
+            avg4  = {22'd0, sum4};
+            diff  = c_s - avg4;
+            out_v = c_s + ((gain * diff) >>> 4);
+            if (out_v < 32'sd0)        sharp_ch = 8'd0;
+            else if (out_v > 32'sd255) sharp_ch = 8'd255;
+            else                       sharp_ch = out_v[7:0];
+        end
+    endfunction
+
+    function automatic [7:0] add_signed_ch(input [7:0] c, input signed [31:0] off_s);
+        reg signed [31:0] c_s, out_v;
+        begin
+            c_s   = {24'd0, c};
+            out_v = c_s + off_s;
+            if (out_v < 32'sd0)        add_signed_ch = 8'd0;
+            else if (out_v > 32'sd255) add_signed_ch = 8'd255;
+            else                       add_signed_ch = out_v[7:0];
+        end
+    endfunction
+
     reg [1:0]  bp_cnt;
     wire       bp_stall = (bp_cnt == 2'b11);
     reg [31:0] frame_buf [0:4095];
@@ -164,8 +205,14 @@ module vfpga_top (
 
     wire in_bounds = (u0_s >= 64'sd0) && (u0_s < 64'sd64) &&
                      (v0_s >= 64'sd0) && (v0_s < 64'sd64);
-    wire [5:0] u0 = u0_s[5:0];
-    wire [5:0] v0 = v0_s[5:0];
+
+    // Stage 4: Mosaic quantization mask (0:1x1, 1:2x2, 2:4x4, 3:8x8, 4:16x16)
+    wire [5:0] m_mask = (reg_mosaic == 3'd0) ? 6'b111111 :
+                        (reg_mosaic == 3'd1) ? 6'b111110 :
+                        (reg_mosaic == 3'd2) ? 6'b111100 :
+                        (reg_mosaic == 3'd3) ? 6'b111000 : 6'b110000;
+    wire [5:0] u0 = u0_s[5:0] & m_mask;
+    wire [5:0] v0 = v0_s[5:0] & m_mask;
     wire [5:0] u1 = (u0 == 6'd63) ? 6'd63 : (u0 + 6'd1);
     wire [5:0] v1 = (v0 == 6'd63) ? 6'd63 : (v0 + 6'd1);
 
@@ -174,16 +221,38 @@ module vfpga_top (
     wire [23:0] p01 = in_bounds ? frame_buf[{v1, u0}][23:0] : OOB_PIXEL[23:0];
     wire [23:0] p11 = in_bounds ? frame_buf[{v1, u1}][23:0] : OOB_PIXEL[23:0];
 
+    // Stage 5: Bilinear Interpolation (active when FLAGS[0]=1 and mosaic==0)
     wire [31:0] bilerp_px = {
         p00[31:24],
         bilerp_ch(p00[23:16], p10[23:16], p01[23:16], p11[23:16], fu, fv),
         bilerp_ch(p00[15:8],  p10[15:8],  p01[15:8],  p11[15:8],  fu, fv),
         bilerp_ch(p00[7:0],   p10[7:0],   p01[7:0],   p11[7:0],   fu, fv)
     };
+    wire [31:0] interp_px = (reg_flags[0] && reg_mosaic == 3'd0) ? bilerp_px : p00;
 
-    wire [31:0] interp_px = reg_flags[0] ? bilerp_px : p00;
-    wire        is_guide  = reg_flags[1] && ((rd_idx[5:0] == 6'd32) || (rd_idx[11:6] == 6'd32));
-    wire [31:0] out_px    = is_guide ? {interp_px[31:24], (interp_px[23:0] ^ 24'hFFFFFF)} : interp_px;
+    // Stage 6: 4-neighbor Laplacian Sharpness / Blur
+    wire [5:0] nu_l = (u0 == 6'd0)  ? 6'd0  : (u0 - 6'd1);
+    wire [5:0] nv_u = (v0 == 6'd0)  ? 6'd0  : (v0 - 6'd1);
+    wire [23:0] px_l = in_bounds ? frame_buf[{v0, nu_l}][23:0] : OOB_PIXEL[23:0];
+    wire [23:0] px_u = in_bounds ? frame_buf[{nv_u, u0}][23:0] : OOB_PIXEL[23:0];
+    wire [31:0] sharp_px = (in_bounds && reg_sharpness != 32'sd0) ? {
+        interp_px[31:24],
+        sharp_ch(interp_px[23:16], px_l[23:16], p10[23:16], px_u[23:16], p01[23:16], reg_sharpness),
+        sharp_ch(interp_px[15:8],  px_l[15:8],  p10[15:8],  px_u[15:8],  p01[15:8],  reg_sharpness),
+        sharp_ch(interp_px[7:0],   px_l[7:0],   p10[7:0],   px_u[7:0],   p01[7:0],   reg_sharpness)
+    } : interp_px;
+
+    // Stage 7: Signed RGB Offset (-128..+127, clamped to 0..255)
+    wire [31:0] rgb_px = {
+        sharp_px[31:24],
+        add_signed_ch(sharp_px[23:16], reg_off_r),
+        add_signed_ch(sharp_px[15:8],  reg_off_g),
+        add_signed_ch(sharp_px[7:0],   reg_off_b)
+    };
+
+    // Stage 8: Optional XOR Crosshair Guide
+    wire        is_guide = reg_flags[1] && ((rd_idx[5:0] == 6'd32) || (rd_idx[11:6] == 6'd32));
+    wire [31:0] out_px   = is_guide ? {rgb_px[31:24], (rgb_px[23:0] ^ 24'hFFFFFF)} : rgb_px;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -194,6 +263,11 @@ module vfpga_top (
             reg_ks_y_q12  <= 32'sd0;
             reg_rot_deg   <= 32'sd0;
             reg_flags     <= 32'd1; // Bilinear ON, XOR Guide OFF
+            reg_off_r     <= 32'sd0;
+            reg_off_g     <= 32'sd0;
+            reg_off_b     <= 32'sd0;
+            reg_sharpness <= 32'sd0;
+            reg_mosaic    <= 3'd0;
             bp_cnt        <= 2'd0;
             emit_active   <= 1'b0;
             wr_idx        <= 12'd0;
@@ -204,13 +278,18 @@ module vfpga_top (
         end else begin
             if (w_en) begin
                 case (addr)
-                    32'h40007000: reg_k1_q16   <= $signed(w_data);
-                    32'h40007004: reg_k2_q16   <= $signed(w_data);
-                    32'h40007008: reg_k3_q16   <= $signed(w_data);
-                    32'h4000700C: reg_ks_x_q12 <= $signed(w_data);
-                    32'h40007010: reg_ks_y_q12 <= $signed(w_data);
-                    32'h40007014: reg_rot_deg  <= $signed(w_data);
-                    32'h40007018: reg_flags    <= w_data;
+                    32'h40007000: reg_k1_q16    <= $signed(w_data);
+                    32'h40007004: reg_k2_q16    <= $signed(w_data);
+                    32'h40007008: reg_k3_q16    <= $signed(w_data);
+                    32'h4000700C: reg_ks_x_q12  <= $signed(w_data);
+                    32'h40007010: reg_ks_y_q12  <= $signed(w_data);
+                    32'h40007014: reg_rot_deg   <= $signed(w_data);
+                    32'h40007018: reg_flags     <= w_data;
+                    32'h40007020: reg_off_r     <= $signed(w_data);
+                    32'h40007024: reg_off_g     <= $signed(w_data);
+                    32'h40007028: reg_off_b     <= $signed(w_data);
+                    32'h4000702C: reg_sharpness <= $signed(w_data);
+                    32'h40007030: reg_mosaic    <= clamped_mosaic;
                     default: ;
                 endcase
             end
