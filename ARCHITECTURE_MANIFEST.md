@@ -28,7 +28,47 @@ F-BB コア（`FPGA-BoardlessBench`）への具象名混入・改変はゼロを
 | `0x2C` | `SHARPNESS` | `int32` | 4 近傍ラプラシアン (`-16`=ぼかし .. `0` .. `+48`=シャープ) |
 | `0x30` | `MOSAIC` | `uint32` | モザイクブロック (`0`=1×1 OFF .. `4`=16×16) |
 
-## 4. フェーズ計画
-- **Phase 1（現在）**: `k1/k2/k3` レンズ補正先行 → キーストーン・回転 → 双線形補間 & XOR ガイド RTL + 独立シナリオ + DPPA 精密スライダーペイン。
+## 4. RTL 処理構造と実行境界 (`vfpga_top.v`)
+
+```mermaid
+flowchart LR
+    subgraph PS ["FW / 共有メモリ (PS)"]
+        SRC["src_mem\n(静止画 / B6 動画)"]
+        DST["dst_mem\n(RTL 出力)"]
+        HDMI["HDMI Output\n(Before / After)"]
+    end
+
+    subgraph DMA ["PG021 AXI DMA (C++ 機能モデル)"]
+        MM2S["MM2S"]
+        S2MM["S2MM"]
+    end
+
+    subgraph RTL ["vfpga_top.v (Verilator RTL)"]
+        FB["Phase 1: frame_buf\n(64x64 格納)"]
+        subgraph PIPE ["Phase 2: 8段直列 (1サイクル組み合わせ / RGB 3ch 並列)"]
+            direction LR
+            S1["1. k1/k2/k3\nレンズ補正"] --> S2["2. Keystone\n台形補正"] --> S3["3. Rotation\n回転"] --> S4["4. Mosaic\n量子化"] --> S5["5. Bilinear\n(RGB 並列)"] --> S6["6. Sharpness\n(RGB 並列)"] --> S7["7. RGB Offset\n(RGB 並列)"] --> S8["8. XOR Guide\nクロスヘア"]
+        end
+        FB -->|"1画素/clk"| S1
+    end
+
+    SRC --> MM2S
+    MM2S -->|"s_axis_* (バックプレッシャー有)"| FB
+    S8 -->|"m_axis_*"| S2MM
+    S2MM --> DST
+    SRC -.->|"左画像"| HDMI
+    DST -.->|"右画像"| HDMI
+```
+
+- **全 8 段の実行先**: `k1/k2/k3` レンズ補正・キーストーン・回転・モザイク・双線形補間・シャープネス／ぼかし・RGB オフセット・XOR クロスヘアガイドのすべてが **Verilator 上の Verilog RTL** で実行される（`main.c` は入力フレーム生成と一致検証のみを担当し、動画モード `GPIO B6 = ON` では一致検証ループも省略して RTL 出力をそのまま HDMI へ表示する）。
+- **直列 / 並列構造**:
+  - **段間（直列・組み合わせ回路）**: 8 段は `k1/k2/k3 → キーストーン → 回転 → モザイク → 双線形補間 → シャープネス → RGB → XOR` の順でカスケード接続され、現在は段間にレジスタ（FF）を挟まない 1 サイクルの組み合わせ回路として記述している。
+  - **フレーム処理（直列・2 フェーズ）**: 先に `MM2S → s_axis_*` で 4,096 画素を `frame_buf` へ格納し、完了後に `rd_idx = 0..4095` を 1 クロック 1 画素で `m_axis_* → S2MM` へ送出する。
+  - **チャネル（並列）**: 同一クロック内で R・G・B の 3 チャネル（`bilerp_ch` × 3、`sharp_ch` × 3、`add_signed_ch` × 3）を並列に計算する。
+- **制御 / 転送の境界（Level 1 と Level 2）**: PG021 AXI DMA レジスタ制御（`MM2S_*` / `S2MM_*`）は F-BB 側の C++ 機能モデル（`process_simple_axi_dma_stream()`）で実装し、`s_axis_*` / `m_axis_*` ハンドシェイク（周期的バックプレッシャー含む）と全画素変換は Verilator RTL で実行する。
+- **実機投入時のトレードオフ**: 実機 FPGA で 100〜150 MHz 等のタイミング制約を満たす場合は、各演算段の間に FF を挿入してパイプライン化し、1 画素／クロックのスループットを維持したままクリティカルパスを短縮する。
+
+## 5. フェーズ計画
+- **Phase 1（現在）**: `k1/k2/k3` レンズ補正先行 → キーストーン・回転 → モザイク・双線形補間・シャープネス・RGB・XOR ガイド RTL + 独立シナリオ（`GPIO B6` 疑似ドライブ動画モード含む）+ DPPA 精密スライダーペイン。
 - **Phase 2（予定）**: 制御点グリッド（`N×M` メッシュ）ドラッグ操作 & 物理座標同期（Lens-Mesh Sync）の DPPA 統合。
 - **Phase 3（予定）**: PS 側 Python ヘルパーによるチェッカーボード自動検出・Smooth Warp 最適化。
