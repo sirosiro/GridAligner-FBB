@@ -35,5 +35,14 @@ fbb lab ./plugins/gridaligner-fbb/scenario/01_lens_mesh_rectify
 ## 同梱 DPPA ペイン
 - **`ga-control-pane`** (`GridAligner Controls`): `k1` / `k2` / `k3`（`0.0001` 刻み）、`Keystone X/Y`、`Rotation`、`RGB Offset R/G/B`、`Sharpness / Blur`、`Mosaic`、**Bilinear 補間** トグル、**XOR Crosshair Guide** トグル、`Reset`。
 
+## GPIO 操作（`GPIO / Pin Array`）
+- **`B0`〜`B5`（OFF → ON）**: Test 1〜6 を個別に再実行します（詳細は [`scenario/01_lens_mesh_rectify/README.md`](scenario/01_lens_mesh_rectify/README.md) を参照）。
+- **`B6`（動画モード切替）**:
+  - **OFF**: キャリブレーション用静止画（チェッカーボード）で歪み・台形・回転・色味を調整。
+  - **ON**: 現在の `align_ctrl0` パラメータを保持したまま、疑似ドライブ動画を毎フレーム Verilator RTL 経由で **HDMI Output** へ表示します（動画中もスライダー操作がリアルタイムに反映されます）。
+
+## ドキュメント
+- [ARCHITECTURE_MANIFEST.md](ARCHITECTURE_MANIFEST.md): 設計原則、レジスタマップ（`align_ctrl0`）、RTL 処理構造・Mermaid データフロー図、フェーズ計画。
+
 ## ライセンス
 MIT License
