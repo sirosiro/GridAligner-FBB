@@ -165,7 +165,7 @@ export default function GridAlignerControlPane() {
       }
     },
       React.createElement('span', { style: { fontWeight: 700, fontSize: '12px', color: '#38bdf8' } },
-        'GridAligner RTL Controls (Q1.16)'
+        'GridAligner RTL Controls'
       ),
       React.createElement('button', {
         type: 'button',
@@ -211,6 +211,7 @@ export default function GridAlignerControlPane() {
             setFlags(next);
             writeReg('FLAGS', next);
           },
+          title: mosaic > 0 ? 'Bilinear interpolation is automatically bypassed in RTL while Mosaic > 0' : 'Toggle bilinear interpolation in RTL',
           style: {
             flex: 1,
             padding: '6px 8px',
@@ -218,11 +219,12 @@ export default function GridAlignerControlPane() {
             fontWeight: 600,
             borderRadius: '5px',
             cursor: 'pointer',
-            border: '1px solid ' + (bilinearOn ? '#0284c7' : '#334155'),
-            backgroundColor: bilinearOn ? '#0369a1' : '#1e293b',
+            opacity: mosaic > 0 ? 0.65 : 1,
+            border: '1px solid ' + (mosaic > 0 ? '#475569' : (bilinearOn ? '#0284c7' : '#334155')),
+            backgroundColor: mosaic > 0 ? '#1e293b' : (bilinearOn ? '#0369a1' : '#1e293b'),
             color: '#f8fafc'
           }
-        }, bilinearOn ? 'Bilinear: ON' : 'Bilinear: OFF'),
+        }, mosaic > 0 ? 'Bilinear: Bypass (Mosaic)' : (bilinearOn ? 'Bilinear: ON' : 'Bilinear: OFF')),
         React.createElement('button', {
           type: 'button',
           onClick: () => {
