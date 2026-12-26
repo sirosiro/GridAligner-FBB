@@ -278,6 +278,106 @@ static bool params_equal(const AlignParams *a, const AlignParams *b) {
            a->sharpness == b->sharpness && a->mosaic == b->mosaic;
 }
 
+/* Procedural car-navigation / dashcam drive frame (64x64 XRGB32) */
+static void generate_drive_frame(volatile uint32_t *src_buf, uint32_t tick) {
+    const int horizon = 28;
+    /* Gentle periodic road curve (-8..+8 pixels at horizon) */
+    int phase = (int)(tick % 64u);
+    int tri = (phase < 32) ? (phase - 16) : (48 - phase); /* -16..+16 */
+    int curve_h = tri / 2;                               /* -8..+8 */
+
+    /* Moving cloud position */
+    int cloud_x = (int)((tick * 1u) % 80u) - 8;
+
+    /* Moving car ahead oscillating slightly along distance and lane */
+    int car_y = horizon + 10 + ((phase < 32) ? (phase / 4) : ((64 - phase) / 4));
+    int car_t = (car_y - horizon) * 100 / (IMG_H - 1 - horizon);
+    int car_cx = 32 + (curve_h * (100 - car_t) * (100 - car_t)) / 10000 - 3;
+
+    for (int y = 0; y < IMG_H; y++) {
+        if (y < horizon) {
+            /* Twilight sky gradient */
+            uint32_t r = (uint32_t)(18 + (y * 2));
+            uint32_t g = (uint32_t)(38 + (y * 4));
+            uint32_t b = (uint32_t)(85 + (y * 5));
+            if (r > 255u) r = 255u;
+            if (g > 255u) g = 255u;
+            if (b > 255u) b = 255u;
+            for (int x = 0; x < IMG_W; x++) {
+                uint32_t pr = r, pg = g, pb = b;
+                /* Soft sunlit clouds */
+                if (y >= 8 && y <= 12 && x >= cloud_x && x <= cloud_x + 11) {
+                    pr = 185u; pg = 210u; pb = 235u;
+                }
+                /* Distant mountain ridge */
+                int mx = (x + (int)(tick / 4u)) % 64;
+                int ridge = horizon - 4 - ((mx < 32) ? (mx / 6) : ((64 - mx) / 6));
+                if (y >= ridge) {
+                    pr = 32u; pg = 58u; pb = 84u;
+                }
+                src_buf[y * IMG_W + x] = (pr << 16) | (pg << 8) | pb;
+            }
+        } else {
+            int depth = y - horizon;                       /* 0..35 */
+            int t = (depth * 100) / (IMG_H - 1 - horizon); /* 0..100 */
+            int inv_t = 100 - t;
+            int road_cx = 32 + (curve_h * inv_t * inv_t) / 10000;
+            int half_w = 4 + (depth * 27) / 35;            /* 4..31 */
+            int road_l = road_cx - half_w;
+            int road_r = road_cx + half_w;
+
+            /* Scrolling lane dash & roadside markers */
+            int persp_z = (1600 / (depth + 4)) + (int)(tick * 4u);
+            bool dash_on = ((persp_z >> 3) & 1) == 0;
+            bool bollard_on = ((persp_z >> 4) & 1) == 0;
+            bool grass_stripe = ((persp_z >> 3) & 1) == 0;
+
+            for (int x = 0; x < IMG_W; x++) {
+                uint32_t r, g, b;
+                if (x >= road_l && x <= road_r) {
+                    /* Asphalt road with subtle perspective shading */
+                    uint32_t shade = (uint32_t)(42 + (depth / 2));
+                    r = shade; g = shade + 4u; b = shade + 10u;
+
+                    /* Outer white/cyan lane lines */
+                    if (x == road_l || x == road_l + 1 || x == road_r || x == road_r - 1) {
+                        r = 210u; g = 235u; b = 245u;
+                    }
+                    /* Animated dashed yellow center line */
+                    else if (dash_on && (x == road_cx || (depth > 18 && x == road_cx - 1))) {
+                        r = 245u; g = 205u; b = 45u;
+                    }
+                } else {
+                    /* Ground terrain with moving speed bands */
+                    if (grass_stripe) {
+                        r = 24u; g = 92u; b = 62u;
+                    } else {
+                        r = 18u; g = 74u; b = 50u;
+                    }
+                    /* Roadside guide bollards */
+                    if (bollard_on && (x == road_l - 3 || x == road_r + 3) && depth > 2) {
+                        r = 235u; g = 245u; b = 255u;
+                    }
+                }
+
+                /* Lead car ahead with glowing red taillights */
+                if (y >= car_y - 4 && y <= car_y && x >= car_cx - 4 && x <= car_cx + 4) {
+                    if (y == car_y - 4 || y == car_y - 3) {
+                        r = 70u; g = 140u; b = 210u; /* blue car cabin */
+                    } else {
+                        r = 170u; g = 185u; b = 205u; /* metallic body */
+                    }
+                    if (y == car_y - 1 && (x == car_cx - 3 || x == car_cx + 3)) {
+                        r = 255u; g = 45u; b = 40u; /* red taillight */
+                    }
+                }
+
+                src_buf[y * IMG_W + x] = (r << 16) | (g << 8) | b;
+            }
+        }
+    }
+}
+
 static void generate_checker_grid_image(volatile uint32_t *src_buf) {
     for (int y = 0; y < IMG_H; y++) {
         for (int x = 0; x < IMG_W; x++) {
@@ -390,14 +490,19 @@ static int poll_channel_done(volatile uint32_t *dma, uint32_t sr_offset, uint32_
     return -1;
 }
 
-static bool run_rectify_frame(volatile uint32_t *dma, volatile uint32_t *ctrl,
-                              volatile uint32_t *src, volatile uint32_t *dst,
-                              uint32_t *out_mismatches) {
+static bool run_rectify_frame_ex(volatile uint32_t *dma, volatile uint32_t *ctrl,
+                                 volatile uint32_t *src, volatile uint32_t *dst,
+                                 bool is_video, uint32_t video_tick,
+                                 bool verify_pixels, uint32_t *out_mismatches) {
     AlignParams p;
     read_align_params(ctrl, &p);
 
     if (axi_dma_soft_reset(dma) != 0) return false;
-    generate_checker_grid_image(src);
+    if (is_video) {
+        generate_drive_frame(src, video_tick);
+    } else {
+        generate_checker_grid_image(src);
+    }
     for (uint32_t i = 0; i < IMG_PIXELS; i++) dst[i] = 0u;
 
     mmio_write(dma, S2MM_DMACR, DMACR_RS | DMACR_IOC_IRQEN);
@@ -417,22 +522,30 @@ static bool run_rectify_frame(volatile uint32_t *dma, volatile uint32_t *ctrl,
     mmio_write(dma, S2MM_DMASR, DMASR_IOC_IRQ);
     if ((mm2s_sr | s2mm_sr) & DMASR_ERR_MASK) return false;
 
-    uint32_t mismatches = 0;
-    for (int y = 0; y < IMG_H; y++) {
-        for (int x = 0; x < IMG_W; x++) {
-            uint32_t exp = expected_rectify_pixel(src, x, y, &p);
-            uint32_t got = dst[y * IMG_W + x];
-            if (got != exp) {
-                if (mismatches < 3) printf("    [mismatch] (%d,%d) exp=0x%08X got=0x%08X\n", x, y, exp, got);
-                mismatches++;
+    if (verify_pixels) {
+        uint32_t mismatches = 0;
+        for (int y = 0; y < IMG_H; y++) {
+            for (int x = 0; x < IMG_W; x++) {
+                uint32_t exp = expected_rectify_pixel(src, x, y, &p);
+                uint32_t got = dst[y * IMG_W + x];
+                if (got != exp) {
+                    if (mismatches < 3) printf("    [mismatch] (%d,%d) exp=0x%08X got=0x%08X\n", x, y, exp, got);
+                    mismatches++;
+                }
             }
         }
+        if (out_mismatches) *out_mismatches = mismatches;
+        if (mismatches != 0) return false;
     }
-    if (out_mismatches) *out_mismatches = mismatches;
-    if (mismatches != 0) return false;
 
     mmio_write(ctrl, CTRL_FRAME_SEQ, mmio_read(ctrl, CTRL_FRAME_SEQ) + 1u);
     return (write_hdmi_bmp(src, dst) == 0);
+}
+
+static bool run_rectify_frame(volatile uint32_t *dma, volatile uint32_t *ctrl,
+                              volatile uint32_t *src, volatile uint32_t *dst,
+                              uint32_t *out_mismatches) {
+    return run_rectify_frame_ex(dma, ctrl, src, dst, false, 0u, true, out_mismatches);
 }
 
 static bool test_case(const char *label, volatile uint32_t *dma, volatile uint32_t *ctrl,
@@ -575,10 +688,15 @@ int main(int argc, char **argv) {
         printf("\nInteractive Lab Ready:\n");
         printf("  DPPA Pane   : GridAligner Controls (k1/k2/k3, KS, Rot, RGB, Sharp, Mosaic, Bilinear, XOR)\n");
         printf("  GPIO B0..B5 : Run Test 1..6\n");
+        printf("  GPIO B6     : Live Drive Video Mode (ON=Car-Nav Video, OFF=Calibration Still)\n");
+
+        uint32_t video_tick = 0u;
+        bool prev_video = false;
 
         while (g_running) {
             uint32_t cur_g = mmio_read(gpio, 0x00u);
             uint32_t rising = cur_g & ~prev_gpio;
+            bool video_on = (cur_g & (1u << 6)) != 0u;
             prev_gpio = cur_g;
 
             if (rising & (1u << 0)) (void)test_case("[Test 1] Neutral Identity...", dma, ctrl, src, dst, &t1);
@@ -588,20 +706,44 @@ int main(int argc, char **argv) {
             if (rising & (1u << 4)) (void)test_case("[Test 5] XOR Crosshair Guide...", dma, ctrl, src, dst, &t5);
             if (rising & (1u << 5)) (void)test_case("[Test 6] RGB + Sharpness + Mosaic...", dma, ctrl, src, dst, &t6);
 
+            if (video_on != prev_video) {
+                prev_video = video_on;
+                if (video_on) {
+                    printf("[Video Mode] ON  — Live Drive View (keeping current align_ctrl0 RTL params)\n");
+                } else {
+                    printf("[Video Mode] OFF — Calibration Still Image\n");
+                    uint32_t mm = 0;
+                    (void)run_rectify_frame(dma, ctrl, src, dst, &mm);
+                }
+            }
+
             AlignParams cur_p;
             read_align_params(ctrl, &cur_p);
-            if (!params_equal(&cur_p, &last_p)) {
+            bool params_changed = !params_equal(&cur_p, &last_p);
+            if (params_changed) {
                 last_p = cur_p;
                 usleep(5000); /* Let sim_main latch updated registers */
                 uint32_t mm = 0;
-                if (run_rectify_frame(dma, ctrl, src, dst, &mm)) {
-                    printf("[RTL Update] k1=%.4f k2=%.4f k3=%.4f ks=(%.3f,%.3f) rot=%d rgb=(%+d,%+d,%+d) sh=%d mos=%u flags=0x%X\n",
-                           cur_p.k1_q16 / 65536.0, cur_p.k2_q16 / 65536.0, cur_p.k3_q16 / 65536.0,
-                           cur_p.ks_x_q12 / 4096.0, cur_p.ks_y_q12 / 4096.0, cur_p.rot_deg,
-                           cur_p.off_r, cur_p.off_g, cur_p.off_b, cur_p.sharpness, cur_p.mosaic, cur_p.flags);
+                if (video_on) {
+                    if (run_rectify_frame_ex(dma, ctrl, src, dst, true, video_tick++, false, &mm)) {
+                        printf("[RTL Update] (video) k1=%.4f k2=%.4f k3=%.4f ks=(%.3f,%.3f) rot=%d rgb=(%+d,%+d,%+d) sh=%d mos=%u flags=0x%X\n",
+                               cur_p.k1_q16 / 65536.0, cur_p.k2_q16 / 65536.0, cur_p.k3_q16 / 65536.0,
+                               cur_p.ks_x_q12 / 4096.0, cur_p.ks_y_q12 / 4096.0, cur_p.rot_deg,
+                               cur_p.off_r, cur_p.off_g, cur_p.off_b, cur_p.sharpness, cur_p.mosaic, cur_p.flags);
+                    }
                 } else {
-                    printf("[RTL Update] FAIL (mismatches=%u)\n", mm);
+                    if (run_rectify_frame(dma, ctrl, src, dst, &mm)) {
+                        printf("[RTL Update] k1=%.4f k2=%.4f k3=%.4f ks=(%.3f,%.3f) rot=%d rgb=(%+d,%+d,%+d) sh=%d mos=%u flags=0x%X\n",
+                               cur_p.k1_q16 / 65536.0, cur_p.k2_q16 / 65536.0, cur_p.k3_q16 / 65536.0,
+                               cur_p.ks_x_q12 / 4096.0, cur_p.ks_y_q12 / 4096.0, cur_p.rot_deg,
+                               cur_p.off_r, cur_p.off_g, cur_p.off_b, cur_p.sharpness, cur_p.mosaic, cur_p.flags);
+                    } else {
+                        printf("[RTL Update] FAIL (mismatches=%u)\n", mm);
+                    }
                 }
+            } else if (video_on) {
+                uint32_t mm = 0;
+                (void)run_rectify_frame_ex(dma, ctrl, src, dst, true, video_tick++, false, &mm);
             }
             usleep(50000);
         }

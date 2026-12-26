@@ -23,3 +23,6 @@ fbb lab ./plugins/gridaligner-fbb/scenario/01_lens_mesh_rectify
 ```
 - **GridAligner Controls** ペインで `k1/k2/k3`（`0.0001` 刻み）、`Keystone X/Y`、`Rotation`、`RGB Offset R/G/B`（`-128〜+127`）、`Sharpness / Blur`（`-16〜+48`）、`Mosaic`（`OFF〜16×16`）、`Bilinear`、`XOR Guide` を操作すると、`align_ctrl0` レジスタ更新 → AXI DMA → Verilator RTL → **HDMI Output** がリアルタイムに更新されます。
 - **GPIO / Pin Array** の `B0`〜`B5`（OFF → ON）で Test 1〜6 を個別に再実行できます。
+- **GPIO `B6`（動画モード切替）**:
+  - **OFF**: キャリブレーション用静止画（チェッカーボード）で歪み・台形・回転・色味を調整。
+  - **ON**: **現在の `align_ctrl0` パラメータをそのまま保持**したまま、疑似ドライブ動画（パース付き道路・流れるセンターライン・前方車両）を毎フレーム Verilator RTL 経由で HDMI Output にストリーミング表示します（動画中もスライダー操作をリアルタイムに反映可能）。
