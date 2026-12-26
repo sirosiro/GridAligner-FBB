@@ -15,16 +15,16 @@
 #include <unistd.h>
 
 /* Hardware Address Map (matching config.dts) */
-#define SRC_MEM_BASE 0x40000000u
-#define SRC_MEM_SIZE 0x4000u
 #define GPIO_BASE    0x40004000u
 #define GPIO_SIZE    0x1000u
 #define DMA_BASE     0x40005000u
 #define DMA_SIZE     0x1000u
 #define CTRL_BASE    0x40007000u
 #define CTRL_SIZE    0x1000u
-#define DST_MEM_BASE 0x40010000u
-#define DST_MEM_SIZE 0x4000u
+#define SRC_MEM_BASE 0x40010000u
+#define SRC_MEM_SIZE 0x40000u
+#define DST_MEM_BASE 0x40050000u
+#define DST_MEM_SIZE 0x40000u
 
 /* align_ctrl0 Register Offsets (matching config.gtr) */
 #define CTRL_K1_Q16    0x00u
@@ -40,9 +40,14 @@
 #define CTRL_OFFSET_B  0x28u
 #define CTRL_SHARPNESS 0x2Cu
 #define CTRL_MOSAIC    0x30u
+#define CTRL_MESH_BASE 0x100u
+#define MESH_N         9
+#define MESH_COUNT     (MESH_N * MESH_N) /* 81 points (8x8 cells of 32x32 px) */
 
 #define FLAG_BILINEAR  (1u << 0)
 #define FLAG_XOR_GUIDE (1u << 1)
+#define FLAG_BYPASS    (1u << 2)
+#define FLAG_MESH_EN   (1u << 3)
 
 /* PG021 AXI DMA Simple-Mode Register Offsets */
 #define MM2S_DMACR    0x00u
@@ -64,8 +69,8 @@
 #define DMASR_ERR_MASK  (DMASR_INT_ERR | DMASR_DEC_ERR)
 #define DMASR_IRQ_MASK  0x7000u
 
-#define IMG_W      64
-#define IMG_H      64
+#define IMG_W      256
+#define IMG_H      256
 #define IMG_PIXELS (IMG_W * IMG_H)
 #define IMG_BYTES  (IMG_PIXELS * 4u)
 #define OOB_PIXEL  0x000A101Au
@@ -86,7 +91,12 @@ typedef struct {
     int32_t  off_b;
     int32_t  sharpness;
     uint32_t mosaic;
+    uint32_t mesh[MESH_COUNT]; /* {dy_q10[15:0], dx_q10[15:0]} */
 } AlignParams;
+
+static inline uint32_t pack_mesh_pt(int16_t dx_q10, int16_t dy_q10) {
+    return ((uint32_t)(uint16_t)dy_q10 << 16) | (uint32_t)(uint16_t)dx_q10;
+}
 
 static volatile bool g_running = true;
 
@@ -152,10 +162,14 @@ static uint8_t add_signed_ch(uint8_t c, int32_t off_s) {
     return (uint8_t)out_v;
 }
 
-/* Exact fixed-point reference matching vfpga_top.v (Lens-Correction-First) */
+/* Exact fixed-point reference matching vfpga_top.v (256x256 + 9x9 Mesh + Bypass) */
 static uint32_t expected_rectify_pixel(const volatile uint32_t *src, int x, int y, const AlignParams *p) {
-    int64_t nx0 = (int64_t)(x - 32) * 32;
-    int64_t ny0 = (int64_t)(y - 32) * 32;
+    if (p->flags & FLAG_BYPASS) {
+        return src[y * IMG_W + x];
+    }
+
+    int64_t nx0 = (int64_t)(x - 128) << 3;
+    int64_t ny0 = (int64_t)(y - 128) << 3;
 
     /* Stage 1: Lens-Correction-First (Brown-Conrady k1*r^2 + k2*r^4 + k3*r^6) */
     int64_t r2_q10 = (nx0 * nx0 + ny0 * ny0) >> 10;
@@ -180,23 +194,58 @@ static uint32_t expected_rectify_pixel(const volatile uint32_t *src, int x, int 
     int64_t nx3 = (nx2 * c_q + ny2 * s_q) >> 10;
     int64_t ny3 = (-nx2 * s_q + ny2 * c_q) >> 10;
 
-    /* Back to Q8 pixel coordinates */
-    int64_t u_q8 = (nx3 + 1024) * 8;
-    int64_t v_q8 = (ny3 + 1024) * 8;
+    /* Stage 3.5: 9x9 Local Mesh Displacement (8x8 cells of 32x32 px) */
+    int64_t nx4 = nx3;
+    int64_t ny4 = ny3;
+    if (p->flags & FLAG_MESH_EN) {
+        int gx = (x >> 5) & 7;
+        int gy = (y >> 5) & 7;
+        int base = gy * MESH_N + gx;
+        uint32_t mw00 = p->mesh[base];
+        uint32_t mw10 = p->mesh[base + 1];
+        uint32_t mw01 = p->mesh[base + MESH_N];
+        uint32_t mw11 = p->mesh[base + MESH_N + 1];
+
+        int64_t tx = x & 31;
+        int64_t ty = y & 31;
+        int64_t ntx = 32 - tx;
+        int64_t nty = 32 - ty;
+
+        int64_t dx00 = (int16_t)(mw00 & 0xFFFFu);
+        int64_t dx10 = (int16_t)(mw10 & 0xFFFFu);
+        int64_t dx01 = (int16_t)(mw01 & 0xFFFFu);
+        int64_t dx11 = (int16_t)(mw11 & 0xFFFFu);
+        int64_t dy00 = (int16_t)((mw00 >> 16) & 0xFFFFu);
+        int64_t dy10 = (int16_t)((mw10 >> 16) & 0xFFFFu);
+        int64_t dy01 = (int16_t)((mw01 >> 16) & 0xFFFFu);
+        int64_t dy11 = (int16_t)((mw11 >> 16) & 0xFFFFu);
+
+        int64_t dx_top = dx00 * ntx + dx10 * tx;
+        int64_t dx_bot = dx01 * ntx + dx11 * tx;
+        int64_t dy_top = dy00 * ntx + dy10 * tx;
+        int64_t dy_bot = dy01 * ntx + dy11 * tx;
+
+        nx4 = nx3 + ((dx_top * nty + dx_bot * ty) >> 10);
+        ny4 = ny3 + ((dy_top * nty + dy_bot * ty) >> 10);
+    }
+
+    /* Back to Q8 pixel coordinates (1024 norm -> 128 px -> *32) */
+    int64_t u_q8 = (nx4 + 1024) << 5;
+    int64_t v_q8 = (ny4 + 1024) << 5;
     int64_t u0_s = u_q8 >> 8;
     int64_t v0_s = v_q8 >> 8;
     uint8_t fu = (uint8_t)(u_q8 & 0xFF);
     uint8_t fv = (uint8_t)(v_q8 & 0xFF);
 
     bool in_bounds = (u0_s >= 0 && u0_s < IMG_W && v0_s >= 0 && v0_s < IMG_H);
-    uint32_t m_mask = (p->mosaic == 0u) ? 0x3Fu :
-                      (p->mosaic == 1u) ? 0x3Eu :
-                      (p->mosaic == 2u) ? 0x3Cu :
-                      (p->mosaic == 3u) ? 0x38u : 0x30u;
+    uint32_t m_mask = (p->mosaic == 0u) ? 0xFFu :
+                      (p->mosaic == 1u) ? 0xFEu :
+                      (p->mosaic == 2u) ? 0xFCu :
+                      (p->mosaic == 3u) ? 0xF8u : 0xF0u;
     int u0 = (int)((uint32_t)u0_s & m_mask);
     int v0 = (int)((uint32_t)v0_s & m_mask);
-    int u1 = (u0 == 63) ? 63 : (u0 + 1);
-    int v1 = (v0 == 63) ? 63 : (v0 + 1);
+    int u1 = (u0 == 255) ? 255 : (u0 + 1);
+    int v1 = (v0 == 255) ? 255 : (v0 + 1);
     int nu_l = (u0 == 0) ? 0 : (u0 - 1);
     int nv_u = (v0 == 0) ? 0 : (v0 - 1);
 
@@ -232,7 +281,7 @@ static uint32_t expected_rectify_pixel(const volatile uint32_t *src, int x, int 
                       ((uint32_t)add_signed_ch((sharp_px >> 8) & 0xFFu,  p->off_g) << 8)  |
                       ((uint32_t)add_signed_ch(sharp_px & 0xFFu,         p->off_b));
 
-    if ((p->flags & FLAG_XOR_GUIDE) && (x == 32 || y == 32)) {
+    if ((p->flags & FLAG_XOR_GUIDE) && (x == 128 || y == 128)) {
         rgb_px = (rgb_px & 0xFF000000u) | ((rgb_px & 0x00FFFFFFu) ^ 0x00FFFFFFu);
     }
     return rgb_px;
@@ -251,6 +300,9 @@ static void read_align_params(volatile uint32_t *ctrl, AlignParams *p) {
     p->off_b     = (int32_t)mmio_read(ctrl, CTRL_OFFSET_B);
     p->sharpness = (int32_t)mmio_read(ctrl, CTRL_SHARPNESS);
     p->mosaic    = mmio_read(ctrl, CTRL_MOSAIC) & 0x7u;
+    for (int i = 0; i < MESH_COUNT; i++) {
+        p->mesh[i] = mmio_read(ctrl, CTRL_MESH_BASE + (uint32_t)i * 4u);
+    }
 }
 
 static void write_align_params(volatile uint32_t *ctrl, const AlignParams *p) {
@@ -266,133 +318,128 @@ static void write_align_params(volatile uint32_t *ctrl, const AlignParams *p) {
     mmio_write(ctrl, CTRL_OFFSET_B,  (uint32_t)p->off_b);
     mmio_write(ctrl, CTRL_SHARPNESS, (uint32_t)p->sharpness);
     mmio_write(ctrl, CTRL_MOSAIC,    p->mosaic > 4u ? 4u : p->mosaic);
-    usleep(8000);
+    for (int i = 0; i < MESH_COUNT; i++) {
+        mmio_write(ctrl, CTRL_MESH_BASE + (uint32_t)i * 4u, p->mesh[i]);
+    }
+    usleep(12000);
 }
 
 static bool params_equal(const AlignParams *a, const AlignParams *b) {
-    return a->k1_q16 == b->k1_q16 && a->k2_q16 == b->k2_q16 &&
-           a->k3_q16 == b->k3_q16 && a->ks_x_q12 == b->ks_x_q12 &&
-           a->ks_y_q12 == b->ks_y_q12 && a->rot_deg == b->rot_deg &&
-           a->flags == b->flags && a->off_r == b->off_r &&
-           a->off_g == b->off_g && a->off_b == b->off_b &&
-           a->sharpness == b->sharpness && a->mosaic == b->mosaic;
+    if (a->k1_q16 != b->k1_q16 || a->k2_q16 != b->k2_q16 ||
+        a->k3_q16 != b->k3_q16 || a->ks_x_q12 != b->ks_x_q12 ||
+        a->ks_y_q12 != b->ks_y_q12 || a->rot_deg != b->rot_deg ||
+        a->flags != b->flags || a->off_r != b->off_r ||
+        a->off_g != b->off_g || a->off_b != b->off_b ||
+        a->sharpness != b->sharpness || a->mosaic != b->mosaic) {
+        return false;
+    }
+    return memcmp(a->mesh, b->mesh, sizeof(a->mesh)) == 0;
 }
 
-/* Procedural car-navigation / dashcam drive frame (64x64 XRGB32) */
+/* Procedural car-navigation / dashcam drive frame (256x256 XRGB32) */
 static void generate_drive_frame(volatile uint32_t *src_buf, uint32_t tick) {
-    const int horizon = 28;
-    /* Gentle periodic road curve (-8..+8 pixels at horizon) */
+    const int horizon = 112;
     int phase = (int)(tick % 64u);
     int tri = (phase < 32) ? (phase - 16) : (48 - phase); /* -16..+16 */
-    int curve_h = tri / 2;                               /* -8..+8 */
+    int curve_h = tri * 2;                               /* -32..+32 */
 
-    /* Moving cloud position */
-    int cloud_x = (int)((tick * 1u) % 80u) - 8;
-
-    /* Moving car ahead oscillating slightly along distance and lane */
-    int car_y = horizon + 10 + ((phase < 32) ? (phase / 4) : ((64 - phase) / 4));
+    int cloud_x = (int)((tick * 4u) % 320u) - 32;
+    int car_y = horizon + 40 + ((phase < 32) ? phase : (64 - phase));
     int car_t = (car_y - horizon) * 100 / (IMG_H - 1 - horizon);
-    int car_cx = 32 + (curve_h * (100 - car_t) * (100 - car_t)) / 10000 - 3;
+    int car_cx = 128 + (curve_h * (100 - car_t) * (100 - car_t)) / 10000 - 12;
 
     for (int y = 0; y < IMG_H; y++) {
         if (y < horizon) {
-            /* Twilight sky gradient */
-            uint32_t r = (uint32_t)(18 + (y * 2));
-            uint32_t g = (uint32_t)(38 + (y * 4));
-            uint32_t b = (uint32_t)(85 + (y * 5));
+            uint32_t r = (uint32_t)(18 + (y / 2));
+            uint32_t g = (uint32_t)(38 + y);
+            uint32_t b = (uint32_t)(85 + (y * 5) / 4);
             if (r > 255u) r = 255u;
             if (g > 255u) g = 255u;
             if (b > 255u) b = 255u;
             for (int x = 0; x < IMG_W; x++) {
                 uint32_t pr = r, pg = g, pb = b;
-                /* Soft sunlit clouds */
-                if (y >= 8 && y <= 12 && x >= cloud_x && x <= cloud_x + 11) {
+                if (y >= 32 && y <= 48 && x >= cloud_x && x <= cloud_x + 44) {
                     pr = 185u; pg = 210u; pb = 235u;
                 }
-                /* Distant mountain ridge */
-                int mx = (x + (int)(tick / 4u)) % 64;
-                int ridge = horizon - 4 - ((mx < 32) ? (mx / 6) : ((64 - mx) / 6));
+                int mx = (x + (int)tick) % 256;
+                int ridge = horizon - 16 - ((mx < 128) ? (mx / 6) : ((256 - mx) / 6));
                 if (y >= ridge) {
                     pr = 32u; pg = 58u; pb = 84u;
                 }
                 src_buf[y * IMG_W + x] = (pr << 16) | (pg << 8) | pb;
             }
         } else {
-            int depth = y - horizon;                       /* 0..35 */
+            int depth = y - horizon;                       /* 0..143 */
             int t = (depth * 100) / (IMG_H - 1 - horizon); /* 0..100 */
             int inv_t = 100 - t;
-            int road_cx = 32 + (curve_h * inv_t * inv_t) / 10000;
-            int half_w = 4 + (depth * 27) / 35;            /* 4..31 */
+            int road_cx = 128 + (curve_h * inv_t * inv_t) / 10000;
+            int half_w = 16 + (depth * 108) / 143;         /* 16..124 */
             int road_l = road_cx - half_w;
             int road_r = road_cx + half_w;
 
-            /* Scrolling lane dash & roadside markers */
-            int persp_z = (1600 / (depth + 4)) + (int)(tick * 4u);
-            bool dash_on = ((persp_z >> 3) & 1) == 0;
-            bool bollard_on = ((persp_z >> 4) & 1) == 0;
-            bool grass_stripe = ((persp_z >> 3) & 1) == 0;
+            int persp_z = (6400 / (depth + 16)) + (int)(tick * 16u);
+            bool dash_on = ((persp_z >> 5) & 1) == 0;
+            bool bollard_on = ((persp_z >> 6) & 1) == 0;
+            bool grass_stripe = ((persp_z >> 5) & 1) == 0;
 
             for (int x = 0; x < IMG_W; x++) {
                 uint32_t r, g, b;
                 if (x >= road_l && x <= road_r) {
-                    /* Asphalt road with subtle perspective shading */
-                    uint32_t shade = (uint32_t)(42 + (depth / 2));
+                    uint32_t shade = (uint32_t)(42 + (depth / 8));
                     r = shade; g = shade + 4u; b = shade + 10u;
 
-                    /* Outer white/cyan lane lines */
-                    if (x == road_l || x == road_l + 1 || x == road_r || x == road_r - 1) {
+                    if (x <= road_l + 5 || x >= road_r - 5) {
                         r = 210u; g = 235u; b = 245u;
-                    }
-                    /* Animated dashed yellow center line */
-                    else if (dash_on && (x == road_cx || (depth > 18 && x == road_cx - 1))) {
+                    } else if (dash_on && x >= road_cx - 2 && x <= road_cx + 2) {
                         r = 245u; g = 205u; b = 45u;
                     }
                 } else {
-                    /* Ground terrain with moving speed bands */
                     if (grass_stripe) {
                         r = 24u; g = 92u; b = 62u;
                     } else {
                         r = 18u; g = 74u; b = 50u;
                     }
-                    /* Roadside guide bollards */
-                    if (bollard_on && (x == road_l - 3 || x == road_r + 3) && depth > 2) {
+                    if (bollard_on && depth > 8 &&
+                        ((x >= road_l - 12 && x <= road_l - 9) ||
+                         (x >= road_r + 9 && x <= road_r + 12))) {
                         r = 235u; g = 245u; b = 255u;
                     }
                 }
 
-                /* Lead car ahead with glowing red taillights */
-                if (y >= car_y - 4 && y <= car_y && x >= car_cx - 4 && x <= car_cx + 4) {
-                    if (y == car_y - 4 || y == car_y - 3) {
-                        r = 70u; g = 140u; b = 210u; /* blue car cabin */
+                if (y >= car_y - 16 && y <= car_y && x >= car_cx - 16 && x <= car_cx + 16) {
+                    if (y <= car_y - 9) {
+                        r = 70u; g = 140u; b = 210u;
                     } else {
-                        r = 170u; g = 185u; b = 205u; /* metallic body */
+                        r = 170u; g = 185u; b = 205u;
                     }
-                    if (y == car_y - 1 && (x == car_cx - 3 || x == car_cx + 3)) {
-                        r = 255u; g = 45u; b = 40u; /* red taillight */
+                    if (y >= car_y - 6 && y <= car_y - 2 &&
+                        ((x >= car_cx - 14 && x <= car_cx - 9) ||
+                         (x >= car_cx + 9 && x <= car_cx + 14))) {
+                        r = 255u; g = 45u; b = 40u;
                     }
                 }
-
                 src_buf[y * IMG_W + x] = (r << 16) | (g << 8) | b;
             }
         }
     }
 }
 
+/* 256x256 calibration checkerboard aligned exactly to 8x8 cells (32x32 px each) */
 static void generate_checker_grid_image(volatile uint32_t *src_buf) {
     for (int y = 0; y < IMG_H; y++) {
         for (int x = 0; x < IMG_W; x++) {
-            bool checker = (((x / 8) + (y / 8)) & 1) != 0;
+            bool checker = (((x >> 5) + (y >> 5)) & 1) != 0;
             uint32_t r = checker ? 205u : 38u;
             uint32_t g = checker ? 215u : 52u;
             uint32_t b = checker ? 225u : 72u;
             /* Colored calibration frame border */
-            if (x < 2 || x >= IMG_W - 2 || y < 2 || y >= IMG_H - 2) {
+            if (x < 4 || x >= IMG_W - 4 || y < 4 || y >= IMG_H - 4) {
                 r = 35u; g = 175u; b = 235u;
             }
             /* Center bullseye ring */
-            int dx = x - 32, dy = y - 32;
+            int dx = x - 128, dy = y - 128;
             int d2 = dx * dx + dy * dy;
-            if (d2 >= 110 && d2 <= 165) {
+            if (d2 >= 1800 && d2 <= 2600) {
                 r = 240u; g = 140u; b = 50u;
             }
             src_buf[y * IMG_W + x] = (r << 16) | (g << 8) | b;
@@ -412,11 +459,10 @@ static void write_le32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFu);
 }
 
-static int write_hdmi_bmp(const volatile uint32_t *src_buf, const volatile uint32_t *dst_buf) {
-    const int scale = 2, div_w = 16, panel_w = IMG_W * scale;
-    const int out_w = panel_w * 2 + div_w, out_h = IMG_H * scale;
-    const uint32_t row_bytes = (uint32_t)(out_w * 3);
-    const uint32_t pix_bytes = row_bytes * (uint32_t)out_h;
+/* After-only 256x256 24-bit BMP (~192 KiB) for HDMI Output pane */
+static int write_hdmi_bmp(const volatile uint32_t *dst_buf) {
+    const uint32_t row_bytes = (uint32_t)(IMG_W * 3); /* 768 bytes, 4-byte aligned */
+    const uint32_t pix_bytes = row_bytes * (uint32_t)IMG_H;
 
     FILE *fp = fopen(HDMI_BMP_TMP, "wb");
     if (!fp) return -1;
@@ -427,8 +473,8 @@ static int write_hdmi_bmp(const volatile uint32_t *src_buf, const volatile uint3
     write_le32(&hdr[2], 54u + pix_bytes);
     write_le32(&hdr[10], 54u);
     write_le32(&hdr[14], 40u);
-    write_le32(&hdr[18], (uint32_t)out_w);
-    write_le32(&hdr[22], (uint32_t)out_h);
+    write_le32(&hdr[18], (uint32_t)IMG_W);
+    write_le32(&hdr[22], (uint32_t)IMG_H);
     write_le16(&hdr[26], 1u);
     write_le16(&hdr[28], 24u);
     write_le32(&hdr[34], pix_bytes);
@@ -437,21 +483,13 @@ static int write_hdmi_bmp(const volatile uint32_t *src_buf, const volatile uint3
         return -1;
     }
 
-    uint8_t row[272 * 3];
-    for (int y = out_h - 1; y >= 0; y--) {
-        int sy = y / scale;
-        for (int x = 0; x < out_w; x++) {
-            uint8_t r, g, b;
-            if (x < panel_w) {
-                uint32_t px = src_buf[sy * IMG_W + (x / scale)];
-                r = (uint8_t)((px >> 16) & 0xFFu); g = (uint8_t)((px >> 8) & 0xFFu); b = (uint8_t)(px & 0xFFu);
-            } else if (x < panel_w + div_w) {
-                r = 0x1E; g = 0x29; b = 0x3B;
-            } else {
-                uint32_t px = dst_buf[sy * IMG_W + ((x - panel_w - div_w) / scale)];
-                r = (uint8_t)((px >> 16) & 0xFFu); g = (uint8_t)((px >> 8) & 0xFFu); b = (uint8_t)(px & 0xFFu);
-            }
-            row[x * 3 + 0] = b; row[x * 3 + 1] = g; row[x * 3 + 2] = r;
+    uint8_t row[IMG_W * 3];
+    for (int y = IMG_H - 1; y >= 0; y--) {
+        for (int x = 0; x < IMG_W; x++) {
+            uint32_t px = dst_buf[y * IMG_W + x];
+            row[x * 3 + 0] = (uint8_t)(px & 0xFFu);         /* B */
+            row[x * 3 + 1] = (uint8_t)((px >> 8) & 0xFFu);  /* G */
+            row[x * 3 + 2] = (uint8_t)((px >> 16) & 0xFFu); /* R */
         }
         if (fwrite(row, 1, row_bytes, fp) != row_bytes) {
             fclose(fp);
@@ -478,7 +516,7 @@ static int axi_dma_soft_reset(volatile uint32_t *dma) {
 }
 
 static int poll_channel_done(volatile uint32_t *dma, uint32_t sr_offset, uint32_t mask, uint32_t *out_sr) {
-    for (int i = 0; i < 2000; i++) {
+    for (int i = 0; i < 5000; i++) {
         uint32_t sr = mmio_read(dma, sr_offset);
         if (sr & mask) {
             if (out_sr) *out_sr = sr;
@@ -503,7 +541,7 @@ static bool run_rectify_frame_ex(volatile uint32_t *dma, volatile uint32_t *ctrl
     } else {
         generate_checker_grid_image(src);
     }
-    for (uint32_t i = 0; i < IMG_PIXELS; i++) dst[i] = 0u;
+    memset((void *)dst, 0, IMG_BYTES);
 
     mmio_write(dma, S2MM_DMACR, DMACR_RS | DMACR_IOC_IRQEN);
     mmio_write(dma, S2MM_DA, DST_MEM_BASE);
@@ -539,7 +577,7 @@ static bool run_rectify_frame_ex(volatile uint32_t *dma, volatile uint32_t *ctrl
     }
 
     mmio_write(ctrl, CTRL_FRAME_SEQ, mmio_read(ctrl, CTRL_FRAME_SEQ) + 1u);
-    return (write_hdmi_bmp(src, dst) == 0);
+    return (write_hdmi_bmp(dst) == 0);
 }
 
 static bool run_rectify_frame(volatile uint32_t *dma, volatile uint32_t *ctrl,
@@ -557,7 +595,7 @@ static bool test_case(const char *label, volatile uint32_t *dma, volatile uint32
         printf("  [FAIL] mismatches=%u\n", mismatches);
         return false;
     }
-    printf("  [PASS] 4096 pixels matched RTL bit-for-bit -> %s updated\n", HDMI_BMP_PATH);
+    printf("  [PASS] %u pixels matched RTL bit-for-bit -> %s updated\n", (unsigned)IMG_PIXELS, HDMI_BMP_PATH);
     return true;
 }
 
@@ -579,7 +617,7 @@ static bool test_irq_and_errors(volatile uint32_t *dma, volatile uint32_t *dst, 
     uint32_t irq_cnt = 0;
     if (uio_fd >= 0) {
         struct pollfd pfd = { .fd = uio_fd, .events = POLLIN, .revents = 0 };
-        if (poll(&pfd, 1, 2000) <= 0 || read(uio_fd, &irq_cnt, sizeof(irq_cnt)) != (ssize_t)sizeof(irq_cnt)) {
+        if (poll(&pfd, 1, 5000) <= 0 || read(uio_fd, &irq_cnt, sizeof(irq_cnt)) != (ssize_t)sizeof(irq_cnt)) {
             printf("  [FAIL] UIO IRQ timeout\n");
             return false;
         }
@@ -656,39 +694,77 @@ int main(int argc, char **argv) {
     int uio_fd = open("/dev/uio0", O_RDWR);
     mmio_write(gpio, 0x04u, 0xFFFFFFFFu); /* All GPIO pins as inputs */
 
-    const AlignParams t1 = { 0, 0, 0, 0, 0, 0, FLAG_BILINEAR, 0, 0, 0, 0, 0u };
-    const AlignParams t2 = { 16384, -4096, 1024, 0, 0, 0, FLAG_BILINEAR, 0, 0, 0, 0, 0u }; /* k1=+0.25, k2=-0.0625, k3=+0.0156 */
-    const AlignParams t3 = { 13107, 0, 0, 614, -410, 18, FLAG_BILINEAR, 0, 0, 0, 0, 0u };   /* Lens-First + KS + rot=18 */
-    const AlignParams t5 = { 13107, 0, 0, 0, 0, 0, FLAG_BILINEAR | FLAG_XOR_GUIDE, 0, 0, 0, 0, 0u };
-    const AlignParams t6 = { 13107, 0, 0, 0, 0, 0, FLAG_BILINEAR | FLAG_XOR_GUIDE, 32, -16, 12, 32, 1u }; /* RGB + Sharp + 2x2 Mosaic */
+    AlignParams t1 = { 0 };
+    t1.flags = FLAG_BILINEAR | FLAG_MESH_EN;
+
+    AlignParams t2 = { 0 };
+    t2.k1_q16 = 16384; t2.k2_q16 = -4096; t2.k3_q16 = 1024;
+    t2.flags = FLAG_BILINEAR | FLAG_MESH_EN;
+
+    AlignParams t3 = { 0 };
+    t3.k1_q16 = 13107; t3.ks_x_q12 = 614; t3.ks_y_q12 = -410; t3.rot_deg = 18;
+    t3.flags = FLAG_BILINEAR | FLAG_MESH_EN;
+
+    AlignParams t5 = { 0 };
+    t5.k1_q16 = 13107;
+    t5.flags = FLAG_BILINEAR | FLAG_XOR_GUIDE | FLAG_MESH_EN;
+
+    AlignParams t6 = { 0 };
+    t6.k1_q16 = 13107; t6.off_r = 32; t6.off_g = -16; t6.off_b = 12; t6.sharpness = 32; t6.mosaic = 1u;
+    t6.flags = FLAG_BILINEAR | FLAG_XOR_GUIDE | FLAG_MESH_EN;
+
+    /* Test 7: 9x9 Local Mesh Warp (smooth radial + localized corner bulge) */
+    AlignParams t7 = { 0 };
+    t7.flags = FLAG_BILINEAR | FLAG_XOR_GUIDE | FLAG_MESH_EN;
+    for (int gy = 0; gy < MESH_N; gy++) {
+        for (int gx = 0; gx < MESH_N; gx++) {
+            int cx = gx - 4, cy = gy - 4;
+            int16_t dx = (int16_t)(cx * 18);
+            int16_t dy = (int16_t)(cy * 14);
+            if (gx == 2 && gy == 2) { dx = 120; dy = -96; }
+            if (gx == 6 && gy == 6) { dx = -112; dy = 88; }
+            t7.mesh[gy * MESH_N + gx] = pack_mesh_pt(dx, dy);
+        }
+    }
+
+    /* Test 8: Non-destructive All-Filters Bypass (keeps Test 7 mesh & filters, outputs raw source) */
+    AlignParams t8 = t7;
+    t8.k1_q16 = 16384;
+    t8.rot_deg = 25;
+    t8.off_r = 40;
+    t8.sharpness = 24;
+    t8.mosaic = 2u;
+    t8.flags |= FLAG_BYPASS;
 
     printf("============================================================\n");
-    printf("  GridAligner-FBB: 01_lens_mesh_rectify\n");
-    printf("  k1/k2/k3 -> Keystone -> Rot -> Mosaic -> Bilerp -> Sharp -> RGB\n");
+    printf("  GridAligner-FBB: 01_lens_mesh_rectify (256x256 + 9x9 Mesh)\n");
+    printf("  k1/k2/k3 -> KS -> Rot -> Mesh9x9 -> Mosaic -> Bilerp -> Sharp -> RGB\n");
     printf("============================================================\n");
 
     int exit_code = 0;
     if (batch_mode) {
         bool ok = true;
-        ok &= test_case("[Test 1] Neutral Identity Pass-Through (Bilinear ON)...", dma, ctrl, src, dst, &t1);
+        ok &= test_case("[Test 1] Neutral Identity Pass-Through (256x256, Bilinear ON)...", dma, ctrl, src, dst, &t1);
         ok &= test_case("[Test 2] Brown-Conrady Lens Correction (k1/k2/k3 Q1.16)...", dma, ctrl, src, dst, &t2);
         ok &= test_case("[Test 3] Lens-First + Keystone X/Y + Rotation (Bilinear)...", dma, ctrl, src, dst, &t3);
         ok &= test_irq_and_errors(dma, dst, uio_fd);
         ok &= test_case("[Test 5] XOR Crosshair Guide Overlay (FLAGS[1]=1)...", dma, ctrl, src, dst, &t5);
         ok &= test_case("[Test 6] RGB Offset + Sharpness (+32) + Mosaic (2x2)...", dma, ctrl, src, dst, &t6);
+        ok &= test_case("[Test 7] 9x9 Local Mesh Warp (FLAGS[3]=1, 81 ctrl pts)...", dma, ctrl, src, dst, &t7);
+        ok &= test_case("[Test 8] All-Filters Bypass / Original Preview (FLAGS[2]=1)...", dma, ctrl, src, dst, &t8);
         printf("\nSummary: %s\n", ok ? "ALL TESTS PASSED" : "ONE OR MORE TESTS FAILED");
         exit_code = ok ? 0 : 1;
     } else {
-        /* Show a compelling Lens-Correction-First + XOR Guide demo immediately on startup */
-        (void)test_case("[Startup] Lens-First (k1=+0.20) + Bilinear + XOR Guide...", dma, ctrl, src, dst, &t5);
+        (void)test_case("[Startup] Lens-First (k1=+0.20) + 9x9 Mesh + Bilinear + XOR...", dma, ctrl, src, dst, &t5);
         AlignParams last_p;
         read_align_params(ctrl, &last_p);
         uint32_t prev_gpio = mmio_read(gpio, 0x00u);
 
-        printf("\nInteractive Lab Ready:\n");
-        printf("  DPPA Pane   : GridAligner Controls (k1/k2/k3, KS, Rot, RGB, Sharp, Mosaic, Bilinear, XOR)\n");
+        printf("\nInteractive Lab Ready (256x256 After-only HDMI):\n");
+        printf("  DPPA Pane   : GridAligner Studio (9x9 Mesh Drag, Auto-Detect, Bypass, Filters)\n");
         printf("  GPIO B0..B5 : Run Test 1..6\n");
         printf("  GPIO B6     : Live Drive Video Mode (ON=Car-Nav Video, OFF=Calibration Still)\n");
+        printf("  GPIO B7     : Run Test 7 (9x9 Mesh Demo)\n");
 
         uint32_t video_tick = 0u;
         bool prev_video = false;
@@ -705,6 +781,7 @@ int main(int argc, char **argv) {
             if (rising & (1u << 3)) (void)test_irq_and_errors(dma, dst, uio_fd);
             if (rising & (1u << 4)) (void)test_case("[Test 5] XOR Crosshair Guide...", dma, ctrl, src, dst, &t5);
             if (rising & (1u << 5)) (void)test_case("[Test 6] RGB + Sharpness + Mosaic...", dma, ctrl, src, dst, &t6);
+            if (rising & (1u << 7)) (void)test_case("[Test 7] 9x9 Local Mesh Warp...", dma, ctrl, src, dst, &t7);
 
             if (video_on != prev_video) {
                 prev_video = video_on;
@@ -722,14 +799,12 @@ int main(int argc, char **argv) {
             bool params_changed = !params_equal(&cur_p, &last_p);
             if (params_changed) {
                 last_p = cur_p;
-                usleep(5000); /* Let sim_main latch updated registers */
+                usleep(5000);
                 uint32_t mm = 0;
                 if (video_on) {
                     if (run_rectify_frame_ex(dma, ctrl, src, dst, true, video_tick++, false, &mm)) {
-                        printf("[RTL Update] (video) k1=%.4f k2=%.4f k3=%.4f ks=(%.3f,%.3f) rot=%d rgb=(%+d,%+d,%+d) sh=%d mos=%u flags=0x%X\n",
-                               cur_p.k1_q16 / 65536.0, cur_p.k2_q16 / 65536.0, cur_p.k3_q16 / 65536.0,
-                               cur_p.ks_x_q12 / 4096.0, cur_p.ks_y_q12 / 4096.0, cur_p.rot_deg,
-                               cur_p.off_r, cur_p.off_g, cur_p.off_b, cur_p.sharpness, cur_p.mosaic, cur_p.flags);
+                        printf("[RTL Update] (video) k1=%.4f rot=%d flags=0x%X mos=%u\n",
+                               cur_p.k1_q16 / 65536.0, cur_p.rot_deg, cur_p.flags, cur_p.mosaic);
                     }
                 } else {
                     if (run_rectify_frame(dma, ctrl, src, dst, &mm)) {

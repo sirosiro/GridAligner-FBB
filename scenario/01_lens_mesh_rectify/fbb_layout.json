@@ -47,7 +47,7 @@
                                         "activeView": "hdmiOutput",
                                         "id": "5"
                                     },
-                                    "size": 1278
+                                    "size": 1085
                                 },
                                 {
                                     "type": "leaf",
@@ -58,7 +58,7 @@
                                         "activeView": "ga-control-pane",
                                         "id": "2"
                                     },
-                                    "size": 707
+                                    "size": 900
                                 }
                             ],
                             "size": 772
@@ -133,7 +133,7 @@
             "params": {
                 "_componentName": "hdmiOutput"
             },
-            "title": "HDMI Output (Before / After)"
+            "title": "HDMI Output (After - RTL)"
         },
         "ga-control-pane": {
             "id": "ga-control-pane",
@@ -141,7 +141,7 @@
             "params": {
                 "_componentName": "ga-control-pane"
             },
-            "title": "GridAligner Controls"
+            "title": "GridAligner Studio"
         },
         "registerTracer": {
             "id": "registerTracer",

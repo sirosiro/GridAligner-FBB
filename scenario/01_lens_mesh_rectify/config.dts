@@ -6,13 +6,6 @@
     model = "gridaligner-fbb-lens-rectify";
     compatible = "generic,fbb-vfpga";
 
-    /* Source Image Buffer (64x64 XRGB32 = 16 KiB) */
-    src_mem: memory@40000000 {
-        compatible = "generic-uio";
-        reg = <0x40000000 0x4000>;
-        label = "/dev/uio2";
-    };
-
     /* GPIO Controller for Interactive Lab Mode */
     gpio0: gpio@40004000 {
         compatible = "xlnx,xps-gpio-1.00.a";
@@ -39,17 +32,24 @@
         label = "/dev/ttyPS0";
     };
 
-    /* GridAligner Rectification Control Registers */
+    /* GridAligner Rectification Control + 9x9 Mesh Registers (0x100..0x240) */
     align_ctrl0: filter@40007000 {
         compatible = "generic-uio";
         reg = <0x40007000 0x1000>;
         label = "/dev/uio4";
     };
 
-    /* Destination Image Buffer (64x64 XRGB32 = 16 KiB) */
-    dst_mem: memory@40010000 {
+    /* Source Image Buffer (256x256 XRGB32 = 256 KiB) */
+    src_mem: memory@40010000 {
         compatible = "generic-uio";
-        reg = <0x40010000 0x4000>;
+        reg = <0x40010000 0x40000>;
+        label = "/dev/uio2";
+    };
+
+    /* Destination Image Buffer (256x256 XRGB32 = 256 KiB) */
+    dst_mem: memory@40050000 {
+        compatible = "generic-uio";
+        reg = <0x40050000 0x40000>;
         label = "/dev/uio3";
     };
 };

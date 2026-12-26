@@ -1,5 +1,6 @@
-// vfpga_top.v - GridAligner-FBB Lens-Correction-First AXI4-Stream RTL IP
-// Pipeline: Brown-Conrady (k1, k2, k3 Q1.16) -> Keystone -> Rotation -> Mosaic -> Bilinear -> Sharpness -> RGB -> XOR Guide
+// vfpga_top.v - GridAligner-FBB Lens-Correction-First AXI4-Stream RTL IP (256x256 + 9x9 Mesh)
+// Pipeline: k1/k2/k3 -> Keystone -> Rotation -> 9x9 Mesh -> Mosaic -> Bilinear -> Sharpness -> RGB -> XOR Guide
+// FLAGS[2] = BYPASS (temporary all-filters OFF, preserves all registers and outputs raw frame_buf[rd_idx])
 module vfpga_top (
     input  wire        clk,
     input  wire        rst_n,
@@ -22,8 +23,10 @@ module vfpga_top (
     input  wire        m_axis_tready,
     output reg         m_axis_tlast
 );
-    localparam [11:0] IMG_LAST  = 12'd4095;
+    localparam [15:0] IMG_LAST  = 16'd65535;
     localparam [31:0] OOB_PIXEL = 32'h000A101A;
+    localparam [31:0] MESH_BASE = 32'h40007100;
+    localparam [31:0] MESH_END  = 32'h40007240; // 81 words (0x100..0x240)
 
     reg signed [31:0] reg_k1_q16;
     reg signed [31:0] reg_k2_q16;
@@ -31,31 +34,41 @@ module vfpga_top (
     reg signed [31:0] reg_ks_x_q12;
     reg signed [31:0] reg_ks_y_q12;
     reg signed [31:0] reg_rot_deg;
-    reg        [31:0] reg_flags;     // bit 0: bilinear enable, bit 1: XOR crosshair guide
+    reg        [31:0] reg_flags;     // bit0: bilinear, bit1: XOR guide, bit2: BYPASS all, bit3: 9x9 mesh enable
     reg signed [31:0] reg_off_r;     // -128..+127
     reg signed [31:0] reg_off_g;     // -128..+127
     reg signed [31:0] reg_off_b;     // -128..+127
     reg signed [31:0] reg_sharpness; // -16 (blur)..0..+48 (sharpen)
     reg        [2:0]  reg_mosaic;    // 0 (1x1)..4 (16x16)
 
+    // 9x9 mesh control point displacements: {dy_q10[15:0], dx_q10[15:0]}
+    reg [31:0] mesh_regs [0:80];
+
     wire [2:0] clamped_mosaic = (w_data > 32'd4) ? 3'd4 : w_data[2:0];
+    wire       is_mesh_addr   = (addr >= MESH_BASE) && (addr <= MESH_END) && (addr[1:0] == 2'b00);
+    wire [6:0] mesh_wr_idx    = {addr[9], addr[7:2]}; // 0x100..0x1FC -> 0..63, 0x200..0x240 -> 64..80
+    wire [6:0] mesh_rd_idx    = is_mesh_addr ? mesh_wr_idx : 7'd0;
 
     always @(*) begin
-        case (addr)
-            32'h40007000: r_data = reg_k1_q16;
-            32'h40007004: r_data = reg_k2_q16;
-            32'h40007008: r_data = reg_k3_q16;
-            32'h4000700C: r_data = reg_ks_x_q12;
-            32'h40007010: r_data = reg_ks_y_q12;
-            32'h40007014: r_data = reg_rot_deg;
-            32'h40007018: r_data = reg_flags;
-            32'h40007020: r_data = reg_off_r;
-            32'h40007024: r_data = reg_off_g;
-            32'h40007028: r_data = reg_off_b;
-            32'h4000702C: r_data = reg_sharpness;
-            32'h40007030: r_data = {29'd0, reg_mosaic};
-            default:      r_data = 32'hdeadbeef;
-        endcase
+        if (is_mesh_addr) begin
+            r_data = mesh_regs[mesh_rd_idx];
+        end else begin
+            case (addr)
+                32'h40007000: r_data = reg_k1_q16;
+                32'h40007004: r_data = reg_k2_q16;
+                32'h40007008: r_data = reg_k3_q16;
+                32'h4000700C: r_data = reg_ks_x_q12;
+                32'h40007010: r_data = reg_ks_y_q12;
+                32'h40007014: r_data = reg_rot_deg;
+                32'h40007018: r_data = reg_flags;
+                32'h40007020: r_data = reg_off_r;
+                32'h40007024: r_data = reg_off_g;
+                32'h40007028: r_data = reg_off_b;
+                32'h4000702C: r_data = reg_sharpness;
+                32'h40007030: r_data = {29'd0, reg_mosaic};
+                default:      r_data = 32'hdeadbeef;
+            endcase
+        end
     end
 
     // Quarter-wave Q1.10 sine LUT (0..90 deg -> 0..1024)
@@ -154,18 +167,18 @@ module vfpga_top (
 
     reg [1:0]  bp_cnt;
     wire       bp_stall = (bp_cnt == 2'b11);
-    reg [31:0] frame_buf [0:4095];
+    reg [31:0] frame_buf [0:65535];
     reg        emit_active;
-    reg [11:0] wr_idx;
-    reg [11:0] rd_idx;
+    reg [15:0] wr_idx;
+    reg [15:0] rd_idx;
 
     assign s_axis_tready = !emit_active && !bp_stall;
 
-    // Normalized output coordinates in Q1.10 ([-1024, +992] for 0..63)
-    wire signed [63:0] out_x = {58'd0, rd_idx[5:0]};
-    wire signed [63:0] out_y = {58'd0, rd_idx[11:6]};
-    wire signed [63:0] nx0   = (out_x - 64'sd32) * 64'sd32;
-    wire signed [63:0] ny0   = (out_y - 64'sd32) * 64'sd32;
+    // Normalized output coordinates in Q1.10 ([-1024, +1016] for 0..255)
+    wire signed [63:0] out_x = {56'd0, rd_idx[7:0]};
+    wire signed [63:0] out_y = {56'd0, rd_idx[15:8]};
+    wire signed [63:0] nx0   = (out_x - 64'sd128) <<< 3;
+    wire signed [63:0] ny0   = (out_y - 64'sd128) <<< 3;
 
     // Stage 1: Lens-Correction-First (Brown-Conrady k1*r^2 + k2*r^4 + k3*r^6)
     wire signed [63:0] r2_q10  = (nx0 * nx0 + ny0 * ny0) >>> 10;
@@ -195,26 +208,59 @@ module vfpga_top (
     wire signed [63:0] nx3     = (nx2 * c_q + ny2 * s_q) >>> 10;
     wire signed [63:0] ny3     = (-nx2 * s_q + ny2 * c_q) >>> 10;
 
-    // Back to Q8 pixel coordinates (256 = 1 pixel)
-    wire signed [63:0] u_q8    = (nx3 + 64'sd1024) * 64'sd8;
-    wire signed [63:0] v_q8    = (ny3 + 64'sd1024) * 64'sd8;
+    // Stage 3.5: 9x9 Local Mesh Displacement (8x8 cells of 32x32 px, zero division)
+    wire [2:0] mgx = rd_idx[7:5];
+    wire [2:0] mgy = rd_idx[15:13];
+    wire [6:0] m_base = ({4'd0, mgy} * 7'd9) + {4'd0, mgx};
+    wire [31:0] mw00 = mesh_regs[m_base];
+    wire [31:0] mw10 = mesh_regs[m_base + 7'd1];
+    wire [31:0] mw01 = mesh_regs[m_base + 7'd9];
+    wire [31:0] mw11 = mesh_regs[m_base + 7'd10];
+
+    wire signed [63:0] mtx  = {59'd0, rd_idx[4:0]};
+    wire signed [63:0] mty  = {59'd0, rd_idx[12:8]};
+    wire signed [63:0] mntx = 64'sd32 - mtx;
+    wire signed [63:0] mnty = 64'sd32 - mty;
+
+    wire signed [63:0] dx00 = {{48{mw00[15]}}, mw00[15:0]};
+    wire signed [63:0] dx10 = {{48{mw10[15]}}, mw10[15:0]};
+    wire signed [63:0] dx01 = {{48{mw01[15]}}, mw01[15:0]};
+    wire signed [63:0] dx11 = {{48{mw11[15]}}, mw11[15:0]};
+    wire signed [63:0] dy00 = {{48{mw00[31]}}, mw00[31:16]};
+    wire signed [63:0] dy10 = {{48{mw10[31]}}, mw10[31:16]};
+    wire signed [63:0] dy01 = {{48{mw01[31]}}, mw01[31:16]};
+    wire signed [63:0] dy11 = {{48{mw11[31]}}, mw11[31:16]};
+
+    wire signed [63:0] dx_top  = (dx00 * mntx) + (dx10 * mtx);
+    wire signed [63:0] dx_bot  = (dx01 * mntx) + (dx11 * mtx);
+    wire signed [63:0] dy_top  = (dy00 * mntx) + (dy10 * mtx);
+    wire signed [63:0] dy_bot  = (dy01 * mntx) + (dy11 * mtx);
+    wire signed [63:0] dx_mesh = ((dx_top * mnty) + (dx_bot * mty)) >>> 10;
+    wire signed [63:0] dy_mesh = ((dy_top * mnty) + (dy_bot * mty)) >>> 10;
+
+    wire signed [63:0] nx4 = reg_flags[3] ? (nx3 + dx_mesh) : nx3;
+    wire signed [63:0] ny4 = reg_flags[3] ? (ny3 + dy_mesh) : ny3;
+
+    // Back to Q8 pixel coordinates (256 = 1 pixel; 1024 norm -> 128 px -> *32)
+    wire signed [63:0] u_q8    = (nx4 + 64'sd1024) <<< 5;
+    wire signed [63:0] v_q8    = (ny4 + 64'sd1024) <<< 5;
     wire signed [63:0] u0_s    = u_q8 >>> 8;
     wire signed [63:0] v0_s    = v_q8 >>> 8;
     wire        [7:0]  fu      = u_q8[7:0];
     wire        [7:0]  fv      = v_q8[7:0];
 
-    wire in_bounds = (u0_s >= 64'sd0) && (u0_s < 64'sd64) &&
-                     (v0_s >= 64'sd0) && (v0_s < 64'sd64);
+    wire in_bounds = (u0_s >= 64'sd0) && (u0_s < 64'sd256) &&
+                     (v0_s >= 64'sd0) && (v0_s < 64'sd256);
 
     // Stage 4: Mosaic quantization mask (0:1x1, 1:2x2, 2:4x4, 3:8x8, 4:16x16)
-    wire [5:0] m_mask = (reg_mosaic == 3'd0) ? 6'b111111 :
-                        (reg_mosaic == 3'd1) ? 6'b111110 :
-                        (reg_mosaic == 3'd2) ? 6'b111100 :
-                        (reg_mosaic == 3'd3) ? 6'b111000 : 6'b110000;
-    wire [5:0] u0 = u0_s[5:0] & m_mask;
-    wire [5:0] v0 = v0_s[5:0] & m_mask;
-    wire [5:0] u1 = (u0 == 6'd63) ? 6'd63 : (u0 + 6'd1);
-    wire [5:0] v1 = (v0 == 6'd63) ? 6'd63 : (v0 + 6'd1);
+    wire [7:0] m_mask = (reg_mosaic == 3'd0) ? 8'hFF :
+                        (reg_mosaic == 3'd1) ? 8'hFE :
+                        (reg_mosaic == 3'd2) ? 8'hFC :
+                        (reg_mosaic == 3'd3) ? 8'hF8 : 8'hF0;
+    wire [7:0] u0 = u0_s[7:0] & m_mask;
+    wire [7:0] v0 = v0_s[7:0] & m_mask;
+    wire [7:0] u1 = (u0 == 8'd255) ? 8'd255 : (u0 + 8'd1);
+    wire [7:0] v1 = (v0 == 8'd255) ? 8'd255 : (v0 + 8'd1);
 
     wire [31:0] p00 = in_bounds ? frame_buf[{v0, u0}]       : OOB_PIXEL;
     wire [23:0] p10 = in_bounds ? frame_buf[{v0, u1}][23:0] : OOB_PIXEL[23:0];
@@ -231,8 +277,8 @@ module vfpga_top (
     wire [31:0] interp_px = (reg_flags[0] && reg_mosaic == 3'd0) ? bilerp_px : p00;
 
     // Stage 6: 4-neighbor Laplacian Sharpness / Blur
-    wire [5:0] nu_l = (u0 == 6'd0)  ? 6'd0  : (u0 - 6'd1);
-    wire [5:0] nv_u = (v0 == 6'd0)  ? 6'd0  : (v0 - 6'd1);
+    wire [7:0] nu_l = (u0 == 8'd0)  ? 8'd0  : (u0 - 8'd1);
+    wire [7:0] nv_u = (v0 == 8'd0)  ? 8'd0  : (v0 - 8'd1);
     wire [23:0] px_l = in_bounds ? frame_buf[{v0, nu_l}][23:0] : OOB_PIXEL[23:0];
     wire [23:0] px_u = in_bounds ? frame_buf[{nv_u, u0}][23:0] : OOB_PIXEL[23:0];
     wire [31:0] sharp_px = (in_bounds && reg_sharpness != 32'sd0) ? {
@@ -250,9 +296,25 @@ module vfpga_top (
         add_signed_ch(sharp_px[7:0],   reg_off_b)
     };
 
-    // Stage 8: Optional XOR Crosshair Guide
-    wire        is_guide = reg_flags[1] && ((rd_idx[5:0] == 6'd32) || (rd_idx[11:6] == 6'd32));
-    wire [31:0] out_px   = is_guide ? {rgb_px[31:24], (rgb_px[23:0] ^ 24'hFFFFFF)} : rgb_px;
+    // Stage 8: Optional XOR Crosshair Guide (center x=128 or y=128)
+    wire        is_guide  = reg_flags[1] && ((rd_idx[7:0] == 8'd128) || (rd_idx[15:8] == 8'd128));
+    wire [31:0] stage8_px = is_guide ? {rgb_px[31:24], (rgb_px[23:0] ^ 24'hFFFFFF)} : rgb_px;
+
+    // Non-destructive All-Filters Bypass (FLAGS[2]=1 outputs raw source pixel)
+    wire [31:0] out_px = reg_flags[2] ? frame_buf[rd_idx] : stage8_px;
+
+    genvar gi;
+    generate
+        for (gi = 0; gi < 81; gi = gi + 1) begin : g_mesh
+            always @(posedge clk or negedge rst_n) begin
+                if (!rst_n) begin
+                    mesh_regs[gi] <= 32'd0;
+                end else if (w_en && is_mesh_addr && ({25'd0, mesh_wr_idx} == gi)) begin
+                    mesh_regs[gi] <= w_data;
+                end
+            end
+        end
+    endgenerate
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -262,7 +324,7 @@ module vfpga_top (
             reg_ks_x_q12  <= 32'sd0;
             reg_ks_y_q12  <= 32'sd0;
             reg_rot_deg   <= 32'sd0;
-            reg_flags     <= 32'd1; // Bilinear ON, XOR Guide OFF
+            reg_flags     <= 32'd9; // Bilinear ON (bit0) + Mesh ON (bit3), XOR OFF, Bypass OFF
             reg_off_r     <= 32'sd0;
             reg_off_g     <= 32'sd0;
             reg_off_b     <= 32'sd0;
@@ -270,13 +332,13 @@ module vfpga_top (
             reg_mosaic    <= 3'd0;
             bp_cnt        <= 2'd0;
             emit_active   <= 1'b0;
-            wr_idx        <= 12'd0;
-            rd_idx        <= 12'd0;
+            wr_idx        <= 16'd0;
+            rd_idx        <= 16'd0;
             m_axis_tdata  <= 32'd0;
             m_axis_tvalid <= 1'b0;
             m_axis_tlast  <= 1'b0;
         end else begin
-            if (w_en) begin
+            if (w_en && !is_mesh_addr) begin
                 case (addr)
                     32'h40007000: reg_k1_q16    <= $signed(w_data);
                     32'h40007004: reg_k2_q16    <= $signed(w_data);
@@ -304,11 +366,11 @@ module vfpga_top (
                 if (!bp_stall && s_axis_tvalid) begin
                     frame_buf[wr_idx] <= s_axis_tdata;
                     if (s_axis_tlast || wr_idx == IMG_LAST) begin
-                        wr_idx      <= 12'd0;
-                        rd_idx      <= 12'd0;
+                        wr_idx      <= 16'd0;
+                        rd_idx      <= 16'd0;
                         emit_active <= 1'b1;
                     end else begin
-                        wr_idx <= wr_idx + 12'd1;
+                        wr_idx <= wr_idx + 16'd1;
                     end
                 end
             end else begin
@@ -317,10 +379,10 @@ module vfpga_top (
                     m_axis_tvalid <= 1'b1;
                     m_axis_tlast  <= (rd_idx == IMG_LAST);
                     if (rd_idx == IMG_LAST) begin
-                        rd_idx      <= 12'd0;
+                        rd_idx      <= 16'd0;
                         emit_active <= 1'b0;
                     end else begin
-                        rd_idx <= rd_idx + 12'd1;
+                        rd_idx <= rd_idx + 16'd1;
                     end
                 end
             end

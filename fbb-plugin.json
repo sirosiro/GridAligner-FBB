@@ -2,18 +2,18 @@
   "schema_version": 1,
   "name": "gridaligner-fbb",
   "vendor": "F-BB Community",
-  "version": "0.1.0",
-  "description": "Boardless FPGA image lens-correction-first & geometric rectification plugin inspired by GridAligner",
+  "version": "0.2.0",
+  "description": "Boardless FPGA 256x256 image lens-correction-first, 9x9 mesh warp & geometric rectification plugin inspired by GridAligner",
   "commands": [
     {
-      "desc": "Stage 1: Lens-Correction-First (k1/k2/k3) & Bilinear Rectification RTL",
+      "desc": "Stage 1: Lens-Correction-First (k1/k2/k3), 9x9 Mesh & Bilinear Rectification RTL (256x256)",
       "cmd": "fbb lab {PLUGIN_DIR}/scenario/01_lens_mesh_rectify"
     }
   ],
   "panes": [
     {
       "id": "ga-control-pane",
-      "title": "GridAligner Controls",
+      "title": "GridAligner Studio",
       "entry": "panes/ga-control-pane/index.js"
     }
   ]
