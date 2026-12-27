@@ -42,6 +42,7 @@
 #define CTRL_MOSAIC    0x30u
 #define CTRL_GUIDE_XY  0x34u
 #define CTRL_SRC_SEQ   0x38u /* SHM RW counter incremented whenever src_mem content changes */
+#define CTRL_SRC_FRAME 0x3Cu /* SHM RW command: selected frame index inside builtin_drive.rle */
 #define DEFAULT_GUIDE_XY ((128u << 16) | 128u)
 #define CTRL_MESH_BASE 0x100u
 #define MESH_N         9
@@ -354,9 +355,9 @@ static bool params_equal(const AlignParams *a, const AlignParams *b) {
     return memcmp(a->mesh, b->mesh, sizeof(a->mesh)) == 0;
 }
 
-/* Pre-distorted built-in camera assets (256x256, identical barrel distortion k1=-0.12 baked offline) */
-#define BUILTIN_STILL_PATH   "assets/builtin_checker.bmp"
-#define BUILTIN_VIDEO_PATH   "assets/builtin_drive.rle"
+/* Pre-distorted built-in camera clip (256x256, barrel distortion k1=-0.12 baked offline)
+ * Frames 0..15 match assets/builtin_checker.bmp bit-for-bit; frames 16..63 are drive frames. */
+#define BUILTIN_VIDEO_PATH     "assets/builtin_drive.rle"
 #define DEFAULT_RECTIFY_K1_Q16 (-7864) /* -0.12 in Q1.16 matching built-in assets */
 
 static uint16_t read_le16(const uint8_t *p) {
@@ -375,52 +376,6 @@ typedef struct {
 } Gar1Clip;
 
 static Gar1Clip g_builtin_clip = { NULL, 0u, 0u };
-
-static bool load_bmp24_to_src(const char *path, volatile uint32_t *src_buf) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) {
-        fprintf(stderr, "Failed to open built-in still asset: %s\n", path);
-        return false;
-    }
-    uint8_t hdr[54];
-    if (fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr) || hdr[0] != 'B' || hdr[1] != 'M') {
-        fprintf(stderr, "Invalid BMP header: %s\n", path);
-        fclose(fp);
-        return false;
-    }
-    uint32_t pix_off = read_le32(&hdr[10]);
-    int32_t  w       = (int32_t)read_le32(&hdr[18]);
-    int32_t  h_raw   = (int32_t)read_le32(&hdr[22]);
-    uint16_t bpp     = read_le16(&hdr[28]);
-    uint32_t comp    = read_le32(&hdr[30]);
-    bool top_down    = (h_raw < 0);
-    int32_t h        = top_down ? -h_raw : h_raw;
-    if (w != IMG_W || h != IMG_H || bpp != 24u || comp != 0u) {
-        fprintf(stderr, "Unsupported BMP format (%dx%d %u-bit comp=%u): %s\n", w, h, bpp, comp, path);
-        fclose(fp);
-        return false;
-    }
-    if (fseek(fp, (long)pix_off, SEEK_SET) != 0) {
-        fclose(fp);
-        return false;
-    }
-    uint8_t row[IMG_W * 3];
-    for (int i = 0; i < IMG_H; i++) {
-        int y = top_down ? i : (IMG_H - 1 - i);
-        if (fread(row, 1, sizeof(row), fp) != sizeof(row)) {
-            fclose(fp);
-            return false;
-        }
-        for (int x = 0; x < IMG_W; x++) {
-            uint32_t b = row[x * 3 + 0];
-            uint32_t g = row[x * 3 + 1];
-            uint32_t r = row[x * 3 + 2];
-            src_buf[y * IMG_W + x] = (r << 16) | (g << 8) | b;
-        }
-    }
-    fclose(fp);
-    return true;
-}
 
 static bool load_gar1_clip(const char *path, Gar1Clip *clip) {
     FILE *fp = fopen(path, "rb");
@@ -592,7 +547,13 @@ typedef enum {
     SRC_KIND_EXT     = 3
 } SrcKind;
 
-static SrcKind g_src_kind = SRC_KIND_NONE;
+static SrcKind  g_src_kind = SRC_KIND_NONE;
+static uint32_t g_last_src_frame = 0u;
+
+static uint32_t clamp_clip_frame(const Gar1Clip *clip, uint32_t req) {
+    if (!clip || clip->frame_count == 0u) return 0u;
+    return (req >= clip->frame_count) ? (clip->frame_count - 1u) : req;
+}
 
 static uint32_t bump_src_seq(volatile uint32_t *ctrl) {
     uint32_t next = mmio_read(ctrl, CTRL_SRC_SEQ) + 1u;
@@ -615,11 +576,14 @@ static bool run_rectify_frame_ex(volatile uint32_t *dma, volatile uint32_t *ctrl
         if (!decode_gar1_frame(&g_builtin_clip, video_tick, src)) return false;
         g_src_kind = SRC_KIND_VIDEO;
         (void)bump_src_seq(ctrl);
-    } else if (g_src_kind != SRC_KIND_BUILTIN) {
-        /* Load pre-distorted built-in calibration BMP once until source mode changes */
-        if (!load_bmp24_to_src(BUILTIN_STILL_PATH, src)) return false;
-        g_src_kind = SRC_KIND_BUILTIN;
-        (void)bump_src_seq(ctrl);
+    } else {
+        uint32_t req_frame = clamp_clip_frame(&g_builtin_clip, mmio_read(ctrl, CTRL_SRC_FRAME));
+        if (g_src_kind != SRC_KIND_BUILTIN || req_frame != g_last_src_frame) {
+            if (!decode_gar1_frame(&g_builtin_clip, req_frame, src)) return false;
+            g_src_kind = SRC_KIND_BUILTIN;
+            g_last_src_frame = req_frame;
+            (void)bump_src_seq(ctrl);
+        }
     }
     memset((void *)dst, 0, IMG_BYTES);
 
@@ -895,9 +859,11 @@ int main(int argc, char **argv) {
             read_align_params(ctrl, &cur_p);
             bool ext_src = (cur_p.flags & FLAG_EXT_SRC) != 0u;
             uint32_t cur_src_seq = mmio_read(ctrl, CTRL_SRC_SEQ);
+            uint32_t cur_src_frame = clamp_clip_frame(&g_builtin_clip, mmio_read(ctrl, CTRL_SRC_FRAME));
             bool ext_updated = ext_src && (cur_src_seq != last_src_seq);
+            bool frame_changed = !video_on && !ext_src && (cur_src_frame != g_last_src_frame);
             bool params_changed = !params_equal(&cur_p, &last_p);
-            if (params_changed || ext_updated) {
+            if (params_changed || ext_updated || frame_changed) {
                 last_p = cur_p;
                 usleep(5000);
                 uint32_t mm = 0;
@@ -908,11 +874,23 @@ int main(int argc, char **argv) {
                     }
                 } else {
                     if (run_rectify_frame(dma, ctrl, src, dst, &mm)) {
-                        printf("[RTL Update]%s k1=%.4f k2=%.4f k3=%.4f ks=(%.3f,%.3f) rot=%d rgb=(%+d,%+d,%+d) sh=%d mos=%u flags=0x%X\n",
-                               ext_updated ? " (ext_img)" : "",
-                               cur_p.k1_q16 / 65536.0, cur_p.k2_q16 / 65536.0, cur_p.k3_q16 / 65536.0,
-                               cur_p.ks_x_q12 / 4096.0, cur_p.ks_y_q12 / 4096.0, cur_p.rot_deg,
-                               cur_p.off_r, cur_p.off_g, cur_p.off_b, cur_p.sharpness, cur_p.mosaic, cur_p.flags);
+                        if (ext_updated) {
+                            printf("[RTL Update] (ext_img) k1=%.4f k2=%.4f k3=%.4f ks=(%.3f,%.3f) rot=%d rgb=(%+d,%+d,%+d) sh=%d mos=%u flags=0x%X\n",
+                                   cur_p.k1_q16 / 65536.0, cur_p.k2_q16 / 65536.0, cur_p.k3_q16 / 65536.0,
+                                   cur_p.ks_x_q12 / 4096.0, cur_p.ks_y_q12 / 4096.0, cur_p.rot_deg,
+                                   cur_p.off_r, cur_p.off_g, cur_p.off_b, cur_p.sharpness, cur_p.mosaic, cur_p.flags);
+                        } else if (frame_changed) {
+                            printf("[RTL Update] (frame=%u) k1=%.4f k2=%.4f k3=%.4f ks=(%.3f,%.3f) rot=%d rgb=(%+d,%+d,%+d) sh=%d mos=%u flags=0x%X\n",
+                                   cur_src_frame,
+                                   cur_p.k1_q16 / 65536.0, cur_p.k2_q16 / 65536.0, cur_p.k3_q16 / 65536.0,
+                                   cur_p.ks_x_q12 / 4096.0, cur_p.ks_y_q12 / 4096.0, cur_p.rot_deg,
+                                   cur_p.off_r, cur_p.off_g, cur_p.off_b, cur_p.sharpness, cur_p.mosaic, cur_p.flags);
+                        } else {
+                            printf("[RTL Update] k1=%.4f k2=%.4f k3=%.4f ks=(%.3f,%.3f) rot=%d rgb=(%+d,%+d,%+d) sh=%d mos=%u flags=0x%X\n",
+                                   cur_p.k1_q16 / 65536.0, cur_p.k2_q16 / 65536.0, cur_p.k3_q16 / 65536.0,
+                                   cur_p.ks_x_q12 / 4096.0, cur_p.ks_y_q12 / 4096.0, cur_p.rot_deg,
+                                   cur_p.off_r, cur_p.off_g, cur_p.off_b, cur_p.sharpness, cur_p.mosaic, cur_p.flags);
+                        }
                     } else {
                         printf("[RTL Update] FAIL (mismatches=%u)\n", mm);
                     }

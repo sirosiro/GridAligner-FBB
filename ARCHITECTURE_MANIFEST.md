@@ -39,6 +39,7 @@ F-BB コア（`FPGA-BoardlessBench`）への具象名混入・改変はゼロを
 | `0x30` | `MOSAIC` | `uint32` | モザイクブロック (`0`=1×1 OFF .. `4`=16×16、RTL 側でハードウェアクランプあり) |
 | `0x34` | `GUIDE_XY` | `uint32` | XOR クロスヘアガイド中心座標 (`{guide_y[7:0] << 16 | guide_x[7:0]}`、既定 `(128, 128)`) |
 | `0x38` | `SRC_SEQ` | `uint32` | **SHM RW カウンタ**（`src_mem` 更新時に FW または DPPA ペインがインクリメント。`main.c` の外部画像更新検知および `ga-mesh-pane` の `GET /api/shm/read` 同期に使用。RTL 未デコード） |
+| `0x3C` | `SRC_FRAME` | `uint32` | **SHM RW コマンド**（組み込み動画 `builtin_drive.rle` の選択フレーム番号 `0..63`。`GPIO B6 = OFF` 時に `main.c` が該当フレームを `src_mem` へ展開する。RTL 未デコード） |
 | `0x100`〜`0x240` | `M00`〜`M88` | `uint32[81]` | `9×9` メッシュ制御点変位配列（行優先 `idx = gy * 9 + gx`、`{dy_q10[15:0], dx_q10[15:0]}` の符号付き Q1.10 ペア） |
 
 *(※ `vfpga_top.v` 側で値域クランプを行うのは `MOSAIC` (`0..4`) のみで、他レジスタの範囲および `FLAGS` 上位ビット・メッシュ変位の制限は DPPA UI / PS 側で制御しています。)*
@@ -82,7 +83,7 @@ flowchart LR
   - `builtin_checker.bmp`（`256×256` 24bit BMP、193 KiB）: バレル歪み（`k1 = -0.12`）が画素に焼き込まれた校正用静止画。
   - `builtin_drive.rle`（`GAR1` 形式・可逆 PackBits RGB24・860 KiB・64 フレーム）: フレーム `0..15` が静止画と同一の歪み済みチェッカーボード、フレーム `16..63` が同一歪み（`k1 = -0.12`）の車載動画。`scripts/bake_builtin_assets.py`（標準ライブラリのみ）でオフライン生成する。
 - **HDMI / DPPA ペイン分離（独立ドッキング解除対応）**:
-  - **GridAligner Mesh Editor (`ga-mesh-pane`)**: `src_mem` を唯一の正本（Single Source of Truth）とし、F-BB 汎用の `GET /api/shm/read` から生 XRGB32 バイト列を取得して描画する（内蔵画像の二重生成コードやモジュール側キャッシュは保持しない）。静止画モード（`GPIO B6 = OFF`）では `SRC_SEQ`（`0x38`）変化でリロード・ポップアウト・`Built-in` 復帰・外部画像読込（`POST /api/shm/write`）を自動同期し、動画モード（`GPIO B6 = ON`）中は直前の校正フレームをそのまま固定表示して `HDMI Output` のみ動画を更新する（`Live`/`Freeze` ボタン不要）。`ResizeObserver` 追従のフルペイン HiDPI `<canvas>` 上で `9×9` メッシュ制御点のマウスドラッグ微調整、`Auto-Detect`、`Mesh: ON/OFF`、非破壊 `Bypass` トグル、右上ズームスライダー（`50%〜400%` / `Fit`）を提供する。
+  - **GridAligner Mesh Editor (`ga-mesh-pane`)**: `src_mem` を唯一の正本（Single Source of Truth）とし、F-BB 汎用の `GET /api/shm/read` から生 XRGB32 バイト列を取得して描画する（内蔵画像の二重生成コードやモジュール側キャッシュは保持しない）。動画ソース表示時（既定の `builtin_drive.rle`、外部静止画 `Load Image` 時は非表示）はペイン下端の全幅に **フレーム選択スライダー（`0..63`）** を表示し、`GPIO B6 = OFF` では `SRC_FRAME`（`0x3C`）経由で `Mesh Editor` と `HDMI Output` の両方に同一フレームを表示する。`GPIO B6 = ON` 中は直前の校正フレームを固定表示して `HDMI Output` のみ動画を更新し、スライダーは無効化する（`Live`/`Freeze` ボタン不要）。`ResizeObserver` 追従のフルペイン HiDPI `<canvas>` 上で `9×9` メッシュ制御点のマウスドラッグ微調整、`Auto-Detect`、`Mesh: ON/OFF`、非破壊 `Bypass` トグル、右上ズームスライダー（`50%〜400%` / `Fit`）を提供する。
   - **GridAligner Controls (`ga-control-pane`)**: `k1/k2/k3`・`Keystone`・`Rotation`・`RGB`・`Sharpness`・`Mosaic`・`Bilinear`・`XOR Guide`・非破壊 `Bypass`・`Reset All` のスライダー／トグル群を独立ペインで提供する。
   - **HDMI Output (`hdmiOutput`)**: RTL 適用後の `After` 画像（`256×256` 非圧縮 BMP、約 192 KiB）のみを表示して検証に専念する。
 - **PS チェッカーボード自動検出ヘルパー (`scripts/detect_checkerboard.py`)**:
@@ -92,4 +93,4 @@ flowchart LR
 ## 6. フェーズ計画
 - **Phase 1（完了）**: `k1/k2/k3` レンズ補正先行 → キーストーン・回転 → モザイク・双線形補間・シャープネス・RGB・XOR ガイド RTL。
 - **Phase 2（完了）**: `256×256` 化 + アドレスマップ再配置 + `9×9` メッシュ配列 RTL（`M00`〜`M88`）+ 非破壊 `Bypass`（`FLAGS[2]`）+ `GridAligner Studio` 専用 DPPA ペイン（`<canvas>` ドラッグ・画像読み込み・`After` 専用 HDMI）。
-- **Phase 3（初期実装完了）**: ブラウザ内 JS および PS Python ヘルパー（`scripts/detect_checkerboard.py`）によるチェッカーボード交点自動検出・`9×9` メッシュ生成。今後の拡張候補として、動画ファイル読込時のフレーム選択スライダー（スライダーを操作しない限り Mesh Editor 側を固定表示する運用）、および歪みの大きい実写画像向けのサブピクセル精密化・Smooth Warp 最適化を想定。
+- **Phase 3（初期実装完了）**: ブラウザ内 JS および PS Python ヘルパー（`scripts/detect_checkerboard.py`）によるチェッカーボード交点自動検出・`9×9` メッシュ生成、および組み込み事前歪み動画（`builtin_drive.rle`）に対する下端全幅フレーム選択スライダー。今後の拡張候補として、外部動画ファイル（`.mp4` / `.webm` 等）の読み込み対応、および歪みの大きい実写画像向けのサブピクセル精密化・Smooth Warp 最適化を想定。

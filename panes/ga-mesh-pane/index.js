@@ -8,6 +8,7 @@ const MESH_N = 9;
 const CELL_PX = 32; // 256 / 8 cells
 const NORM_PER_PX = 8; // Q1.10 normalized units per pixel at 256x256
 const MAX_DISP_Q10 = 1024;
+const BUILTIN_FRAME_COUNT = 64; // builtin_drive.rle: 0..15 checkerboard, 16..63 drive
 
 const FLAG_BYPASS = 4;
 const FLAG_MESH_EN = 8;
@@ -175,6 +176,7 @@ export default function GridAlignerMeshPane() {
 
   const [flags, setFlags] = useState(1 | FLAG_MESH_EN);
   const [mesh, setMesh] = useState(makeIdentityMesh);
+  const [frameIdx, setFrameIdx] = useState(0);
   const [zoom, setZoom] = useState(100); // % relative to current pane Fit size (50..400)
   const [fitSize, setFitSize] = useState(280);
   const [hoverIdx, setHoverIdx] = useState(-1);
@@ -186,6 +188,9 @@ export default function GridAlignerMeshPane() {
   const srcCanvasRef = useRef(null);
   const dragRef = useRef({ active: false, idx: -1 });
   const lastEmitRef = useRef(0);
+  const lastFrameEmitRef = useRef(0);
+  const frameScrubRef = useRef(false);
+  const frameIdxRef = useRef(0);
   const fetchingRef = useRef(false);
   const pendingFetchRef = useRef(null); // { seq, label }
   const lastFetchedSeqRef = useRef(null);
@@ -597,7 +602,27 @@ export default function GridAlignerMeshPane() {
     const nextFlags = flagsRef.current & ~FLAG_EXT_SRC;
     setFlags(nextFlags);
     writeReg('FLAGS', nextFlags);
-    setStatusMsg('Restoring built-in image from firmware...');
+    setStatusMsg('Restoring built-in clip from firmware...');
+  };
+
+  useEffect(() => {
+    if (frameScrubRef.current) return;
+    if (alignRegs.SRC_FRAME === undefined) return;
+    const raw = readSigned32(alignRegs, 'SRC_FRAME', 0) >>> 0;
+    const clamped = Math.max(0, Math.min(BUILTIN_FRAME_COUNT - 1, raw));
+    frameIdxRef.current = clamped;
+    setFrameIdx(clamped);
+  }, [alignRegs.SRC_FRAME?.decimal]);
+
+  const emitFrameSeek = (idx, force = false) => {
+    const clamped = Math.max(0, Math.min(BUILTIN_FRAME_COUNT - 1, Math.round(idx)));
+    frameIdxRef.current = clamped;
+    setFrameIdx(clamped);
+    const now = Date.now();
+    if (force || now - lastFrameEmitRef.current >= 40) {
+      lastFrameEmitRef.current = now;
+      writeReg('SRC_FRAME', clamped);
+    }
   };
 
   const handleResetMesh = () => {
@@ -749,6 +774,64 @@ export default function GridAlignerMeshPane() {
         }
       })
     ),
+    // Full-width bottom-edge frame slider: shown only when current source is video (hidden for still images)
+    !extSrcOn ? React.createElement('div', {
+      style: {
+        padding: '5px 10px',
+        backgroundColor: '#0f172a',
+        borderTop: '1px solid #1e293b',
+        display: 'flex',
+        alignItems: 'center',
+        gap: '8px'
+      }
+    },
+      React.createElement('span', {
+        style: {
+          fontSize: '10px', fontFamily: 'monospace', fontWeight: 600,
+          color: videoModeOn ? '#64748b' : '#38bdf8',
+          minWidth: '58px', whiteSpace: 'nowrap'
+        }
+      }, `${String(frameIdx).padStart(2, '0')} / ${BUILTIN_FRAME_COUNT - 1}`),
+      React.createElement('input', {
+        type: 'range',
+        min: 0,
+        max: BUILTIN_FRAME_COUNT - 1,
+        step: 1,
+        value: frameIdx,
+        disabled: videoModeOn,
+        'aria-label': 'Video frame slider',
+        title: videoModeOn
+          ? 'Turn GPIO B6 OFF to scrub frames'
+          : 'Select frame from built-in video (0..15: checkerboard, 16..63: drive)',
+        onPointerDown: () => { frameScrubRef.current = true; },
+        onChange: (e) => {
+          frameScrubRef.current = true;
+          emitFrameSeek(Number(e.target.value), false);
+        },
+        onPointerUp: (e) => {
+          frameScrubRef.current = false;
+          emitFrameSeek(Number(e.currentTarget.value), true);
+        },
+        onKeyUp: (e) => {
+          frameScrubRef.current = false;
+          emitFrameSeek(Number(e.currentTarget.value), true);
+        },
+        onBlur: () => {
+          if (frameScrubRef.current) {
+            frameScrubRef.current = false;
+            emitFrameSeek(frameIdxRef.current, true);
+          }
+        },
+        style: {
+          flex: 1,
+          minWidth: 0,
+          accentColor: '#38bdf8',
+          cursor: videoModeOn ? 'not-allowed' : 'pointer',
+          opacity: videoModeOn ? 0.5 : 1,
+          margin: 0
+        }
+      })
+    ) : null,
     React.createElement('div', {
       style: {
         padding: '4px 10px', fontSize: '10px', color: '#94a3b8', fontFamily: 'monospace',
