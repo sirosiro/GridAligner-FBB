@@ -63,7 +63,7 @@ flowchart LR
         FB["Phase 1: frame_buf\n(256x256 格納)"]
         subgraph PIPE ["Phase 2: 直列パイプライン (1サイクル組み合わせ / RGB 3ch 並列)"]
             direction LR
-            S1["1. k1/k2/k3\nレンズ補正"] --> S2["2. Keystone\n台形補正"] --> S3["3. Rotation\n回転"] --> S35["3.5. 9x9 Mesh\n局所変位補間"] --> S4["4. Mosaic\n量子化"] --> S5["5. Bilinear\n(Mosaic=0時のみ)"] --> S6["6. Sharpness\n(中心=前段 / 4近傍=生FB)"] --> S7["7. RGB Offset"] --> S8["8. XOR Guide\n(x=128/y=128)"]
+            S1["1. k1/k2/k3\nレンズ補正"] --> S2["2. Keystone\n台形補正"] --> S3["3. Rotation\n回転"] --> S35["3.5. 9x9 Mesh\n局所変位補間"] --> S4["4. Mosaic\n量子化"] --> S5["5. Bilinear\n(Mosaic=0時のみ)"] --> S6["6. Sharpness\n(中心=前段 / 4近傍=生FB)"] --> S7["7. RGB Offset"] --> S8["8. XOR Guide\n(GUIDE_XY / 目盛り付)"]
         end
         MUX["Bypass Mux\n(FLAGS[2])"]
         FB -->|"1画素/clk"| S1
@@ -84,7 +84,8 @@ flowchart LR
   - `builtin_drive.rle`（`GAR1` 形式・可逆 PackBits RGB24・860 KiB・64 フレーム）: フレーム `0..15` が静止画と同一の歪み済みチェッカーボード、フレーム `16..63` が同一歪み（`k1 = -0.12`）の車載動画。`scripts/bake_builtin_assets.py`（標準ライブラリのみ）でオフライン生成する。
 - **HDMI / DPPA ペイン分離（独立ドッキング解除対応）**:
   - **GridAligner Mesh Editor (`ga-mesh-pane`)**: `src_mem` を唯一の正本（Single Source of Truth）とし、F-BB 汎用の `GET /api/shm/read` から生 XRGB32 バイト列を取得して描画する（内蔵画像の二重生成コードやモジュール側キャッシュは保持しない）。`Load Media` は静止画（`image/*`）および外部動画（`video/*`: `.mp4` / `.webm` / `.mov` 等）を受け付け、`16:9` 等の非正方形メディアは縦横比を維持して全画角を収める **`Fit`（レターボックス）** で `256×256` 化する（`16:9` 時は `256×144` を中央配置し上下 `56px` 黒帯）。動画ソース表示時（既定の `builtin_drive.rle` または外部動画。静止画時は非表示）はペイン下端の全幅に **フレーム／時間選択スライダー** を表示し、`GPIO B6 = OFF` では `Mesh Editor` と `HDMI Output` の両方に同一フレームを表示する。`GPIO B6 = ON` 中は `HDMI Output` のみ動画再生（外部動画は作業バッファ再利用・インライン `Web Worker` 50 ms 周期タイマーで約 `20 fps` 転送、音声は F-BB 標準 `HDMI Output` の汎用 `Audio: OFF / ON` トグル `dashboard.hdmiAudioEnabled` に連動してブラウザ直接再生）し、`Mesh Editor` は直前の校正フレームを固定表示・スライダーは無効化する（`Live`/`Freeze` ボタン不要）。`ResizeObserver` 追従のフルペイン HiDPI `<canvas>` 上で `9×9` メッシュ制御点のマウスドラッグ微調整、`Auto-Detect`、`Mesh: ON/OFF`、非破壊 `Bypass` トグル、右上ズームスライダー（`50%〜400%` / `Fit`）を提供する。
-  - **GridAligner Controls (`ga-control-pane`)**: `k1/k2/k3`・`Keystone`・`Rotation`・`RGB`・`Sharpness`・`Mosaic`・`Bilinear`・`XOR Guide`・非破壊 `Bypass`・`Reset All` のスライダー／トグル群を独立ペインで提供する。
+  - **9×9 メッシュ制御点の RTL 反映経路**: `ga-mesh-pane` のドラッグ・`Auto-Detect`・`Reset Mesh` から `mmio:write` で `M00`〜`M88`（`0x100`〜`0x240`）を SHM へ書き込み、`vfpga_top.v` が `mesh_wr_idx = {addr[9], addr[7:2]}` で `mesh_regs[0:80]`（衝突なし・全 81 点）へデコード・保持する。Stage 3.5 では所属セル 4 隅（`mw00 / mw10 / mw01 / mw11`）を算術右シフト（`>>> 10`）で双線形補間し、`FLAGS[3]=1` かつ `FLAGS[2]=0` のときに `(nx3, ny3)` へ加算する（`Mesh: OFF` や `Bypass` 中も `mesh_regs` の値は保持）。`Test 7` で `main.c` 参照演算と全 65,536 画素のビット完全一致を確認済み。
+  - **GridAligner Controls (`ga-control-pane`)**: `k1/k2/k3`・`Keystone`・`Rotation`・`RGB`・`Sharpness`・`Mosaic`・`Bilinear`・`XOR Guide`（`GUIDE_XY` 中心リセットボタン付き）・非破壊 `Bypass`・`Reset All`（外部画像保持 `FLAG_EXT_SRC` 維持）のスライダー／トグル群を独立ペインで提供する。
   - **HDMI Output (`hdmiOutput`)**: RTL 適用後の `After` 画像（`256×256` 非圧縮 BMP、約 192 KiB）のみを表示して検証に専念する。
 - **PS チェッカーボード自動検出ヘルパー (`scripts/detect_checkerboard.py`)**:
   - 標準ライブラリのみで動作する CLI ツール。24bit BMP から `7×7` 内部交点を検出し、重心補正付き Q1.10 `9×9` メッシュ JSON 出力および SHM への直接書き込みに対応する。
@@ -92,5 +93,5 @@ flowchart LR
 
 ## 6. フェーズ計画
 - **Phase 1（完了）**: `k1/k2/k3` レンズ補正先行 → キーストーン・回転 → モザイク・双線形補間・シャープネス・RGB・XOR ガイド RTL。
-- **Phase 2（完了）**: `256×256` 化 + アドレスマップ再配置 + `9×9` メッシュ配列 RTL（`M00`〜`M88`）+ 非破壊 `Bypass`（`FLAGS[2]`）+ `GridAligner Studio` 専用 DPPA ペイン（`<canvas>` ドラッグ・画像読み込み・`After` 専用 HDMI）。
-- **Phase 3（完了）**: ブラウザ内 JS および PS Python ヘルパー（`scripts/detect_checkerboard.py`）によるチェッカーボード交点自動検出・`9×9` メッシュ生成、組み込み事前歪み動画（`builtin_drive.rle`）に対する下端全幅フレーム選択スライダー、およびブラウザ標準 `<video>` による外部動画ファイル（`.mp4` / `.webm` 等、`Fit` レターボックス・約 10 fps 再生）の読み込み・シーク対応。今後の拡張候補として、歪みの大きい実写画像向けのサブピクセル精密化・Smooth Warp 最適化を想定。
+- **Phase 2（完了）**: `256×256` 化 + アドレスマップ再配置 + `9×9` メッシュ配列 RTL（`M00`〜`M88`）+ 非破壊 `Bypass`（`FLAGS[2]`）+ 専用 DPPA ペイン（`GridAligner Mesh Editor` / `GridAligner Controls` 分離・`<canvas>` ドラッグ・画像読み込み・`After` 専用 HDMI）。
+- **Phase 3（完了）**: ブラウザ内 JS および PS Python ヘルパー（`scripts/detect_checkerboard.py`）によるチェッカーボード交点自動検出・`9×9` メッシュ生成、組み込み事前歪み動画（`builtin_drive.rle`）に対する下端全幅フレーム選択スライダー、およびブラウザ標準 `<video>` による外部動画ファイル（`.mp4` / `.webm` 等、`Fit` レターボックス・`Web Worker` 約 `20 fps` 転送・汎用 HDMI `Audio: OFF / ON` 連動）の読み込み・シーク対応。今後の拡張候補として、歪みの大きい実写画像向けのサブピクセル精密化・Smooth Warp 最適化を想定。
