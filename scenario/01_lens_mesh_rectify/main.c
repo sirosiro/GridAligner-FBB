@@ -41,6 +41,7 @@
 #define CTRL_SHARPNESS 0x2Cu
 #define CTRL_MOSAIC    0x30u
 #define CTRL_GUIDE_XY  0x34u
+#define CTRL_SRC_SEQ   0x38u /* SHM RW counter incremented whenever src_mem content changes */
 #define DEFAULT_GUIDE_XY ((128u << 16) | 128u)
 #define CTRL_MESH_BASE 0x100u
 #define MESH_N         9
@@ -50,6 +51,7 @@
 #define FLAG_XOR_GUIDE (1u << 1)
 #define FLAG_BYPASS    (1u << 2)
 #define FLAG_MESH_EN   (1u << 3)
+#define FLAG_EXT_SRC   (1u << 4) /* Preserve external image uploaded to src_mem */
 
 /* PG021 AXI DMA Simple-Mode Register Offsets */
 #define MM2S_DMACR    0x00u
@@ -607,6 +609,21 @@ static int poll_channel_done(volatile uint32_t *dma, uint32_t sr_offset, uint32_
     return -1;
 }
 
+typedef enum {
+    SRC_KIND_NONE    = 0,
+    SRC_KIND_BUILTIN = 1,
+    SRC_KIND_VIDEO   = 2,
+    SRC_KIND_EXT     = 3
+} SrcKind;
+
+static SrcKind g_src_kind = SRC_KIND_NONE;
+
+static uint32_t bump_src_seq(volatile uint32_t *ctrl) {
+    uint32_t next = mmio_read(ctrl, CTRL_SRC_SEQ) + 1u;
+    mmio_write(ctrl, CTRL_SRC_SEQ, next);
+    return next;
+}
+
 static bool run_rectify_frame_ex(volatile uint32_t *dma, volatile uint32_t *ctrl,
                                  volatile uint32_t *src, volatile uint32_t *dst,
                                  bool is_video, uint32_t video_tick,
@@ -615,10 +632,18 @@ static bool run_rectify_frame_ex(volatile uint32_t *dma, volatile uint32_t *ctrl
     read_align_params(ctrl, &p);
 
     if (axi_dma_soft_reset(dma) != 0) return false;
-    if (is_video) {
+    if (p.flags & FLAG_EXT_SRC) {
+        /* External image mode: preserve src_mem uploaded via /api/shm/write */
+        g_src_kind = SRC_KIND_EXT;
+    } else if (is_video) {
         generate_drive_frame(src, video_tick);
-    } else {
+        g_src_kind = SRC_KIND_VIDEO;
+        (void)bump_src_seq(ctrl);
+    } else if (g_src_kind != SRC_KIND_BUILTIN) {
+        /* Generate built-in calibration checkerboard once until source mode changes */
         generate_checker_grid_image(src);
+        g_src_kind = SRC_KIND_BUILTIN;
+        (void)bump_src_seq(ctrl);
     }
     memset((void *)dst, 0, IMG_BYTES);
 
@@ -858,6 +883,7 @@ int main(int argc, char **argv) {
 
         uint32_t video_tick = 0u;
         bool prev_video = false;
+        uint32_t last_src_seq = mmio_read(ctrl, CTRL_SRC_SEQ);
 
         while (g_running) {
             uint32_t cur_g = mmio_read(gpio, 0x00u);
@@ -886,19 +912,23 @@ int main(int argc, char **argv) {
 
             AlignParams cur_p;
             read_align_params(ctrl, &cur_p);
+            bool ext_src = (cur_p.flags & FLAG_EXT_SRC) != 0u;
+            uint32_t cur_src_seq = mmio_read(ctrl, CTRL_SRC_SEQ);
+            bool ext_updated = ext_src && (cur_src_seq != last_src_seq);
             bool params_changed = !params_equal(&cur_p, &last_p);
-            if (params_changed) {
+            if (params_changed || ext_updated) {
                 last_p = cur_p;
                 usleep(5000);
                 uint32_t mm = 0;
-                if (video_on) {
+                if (video_on && !ext_src) {
                     if (run_rectify_frame_ex(dma, ctrl, src, dst, true, video_tick++, false, &mm)) {
                         printf("[RTL Update] (video) k1=%.4f rot=%d flags=0x%X mos=%u\n",
                                cur_p.k1_q16 / 65536.0, cur_p.rot_deg, cur_p.flags, cur_p.mosaic);
                     }
                 } else {
                     if (run_rectify_frame(dma, ctrl, src, dst, &mm)) {
-                        printf("[RTL Update] k1=%.4f k2=%.4f k3=%.4f ks=(%.3f,%.3f) rot=%d rgb=(%+d,%+d,%+d) sh=%d mos=%u flags=0x%X\n",
+                        printf("[RTL Update]%s k1=%.4f k2=%.4f k3=%.4f ks=(%.3f,%.3f) rot=%d rgb=(%+d,%+d,%+d) sh=%d mos=%u flags=0x%X\n",
+                               ext_updated ? " (ext_img)" : "",
                                cur_p.k1_q16 / 65536.0, cur_p.k2_q16 / 65536.0, cur_p.k3_q16 / 65536.0,
                                cur_p.ks_x_q12 / 4096.0, cur_p.ks_y_q12 / 4096.0, cur_p.rot_deg,
                                cur_p.off_r, cur_p.off_g, cur_p.off_b, cur_p.sharpness, cur_p.mosaic, cur_p.flags);
@@ -906,9 +936,13 @@ int main(int argc, char **argv) {
                         printf("[RTL Update] FAIL (mismatches=%u)\n", mm);
                     }
                 }
-            } else if (video_on) {
+                last_src_seq = mmio_read(ctrl, CTRL_SRC_SEQ);
+            } else if (video_on && !ext_src) {
                 uint32_t mm = 0;
                 (void)run_rectify_frame_ex(dma, ctrl, src, dst, true, video_tick++, false, &mm);
+                last_src_seq = mmio_read(ctrl, CTRL_SRC_SEQ);
+            } else if (!ext_src) {
+                last_src_seq = cur_src_seq;
             }
             usleep(50000);
         }

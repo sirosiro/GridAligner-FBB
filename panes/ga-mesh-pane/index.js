@@ -1,16 +1,54 @@
-// @intent:responsibility GridAligner-FBB Mesh Editor DPPA pane (responsive full-pane 9x9 mesh drag, top-right F-BB zoom slider, HiDPI rendering, auto-detect, load image, non-destructive Bypass)
+// @intent:responsibility GridAligner-FBB Mesh Editor DPPA pane (reads src_mem directly via GET /api/shm/read as Single Source of Truth; responsive full-pane 9x9 mesh drag, top-right zoom slider, HiDPI rendering, auto-detect, load image, non-destructive Bypass)
 export const minApiVersion = 1;
 
 const IMG_W = 256;
 const IMG_H = 256;
+const IMG_BYTES = IMG_W * IMG_H * 4;
 const MESH_N = 9;
 const CELL_PX = 32; // 256 / 8 cells
 const NORM_PER_PX = 8; // Q1.10 normalized units per pixel at 256x256
 const MAX_DISP_Q10 = 1024;
-const CAM_BARREL_K1 = -0.12;
 
 const FLAG_BYPASS = 4;
 const FLAG_MESH_EN = 8;
+const FLAG_EXT_SRC = 16;
+
+function canvasToXrgb32Base64(canvas) {
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const rgba = ctx.getImageData(0, 0, IMG_W, IMG_H).data;
+  const bytes = new Uint8Array(IMG_BYTES);
+  for (let i = 0; i < IMG_W * IMG_H; i++) {
+    // Little-endian XRGB32: [B, G, R, 0x00]
+    bytes[i * 4] = rgba[i * 4 + 2];
+    bytes[i * 4 + 1] = rgba[i * 4 + 1];
+    bytes[i * 4 + 2] = rgba[i * 4];
+    bytes[i * 4 + 3] = 0;
+  }
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+function drawXrgb32ToCanvas(canvas, arrayBuffer) {
+  const bytes = new Uint8Array(arrayBuffer);
+  if (bytes.length < IMG_BYTES) return false;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  const img = ctx.createImageData(IMG_W, IMG_H);
+  const rgba = img.data;
+  for (let i = 0; i < IMG_W * IMG_H; i++) {
+    const p = i * 4;
+    // Little-endian XRGB32: [B, G, R, 0x00] -> RGBA
+    rgba[p] = bytes[p + 2];
+    rgba[p + 1] = bytes[p + 1];
+    rgba[p + 2] = bytes[p];
+    rgba[p + 3] = 255;
+  }
+  ctx.putImageData(img, 0, 0);
+  return true;
+}
 
 function meshRegName(gy, gx) {
   return `M${gy}${gx}`;
@@ -41,64 +79,6 @@ function readSigned32(regMap, name, fallback = 0) {
   const raw = typeof entry.decimal === 'number' ? entry.decimal : parseInt(entry.value || '0', 16);
   if (Number.isNaN(raw)) return fallback;
   return raw | 0;
-}
-
-function barrelUnmapNorm(sx, sy, k1) {
-  const r2s = sx * sx + sy * sy;
-  if (r2s < 1e-12 || k1 === 0) return [sx, sy];
-  const rs = Math.sqrt(r2s);
-  let lo = 0;
-  let hi = k1 < 0 ? Math.sqrt(-1 / (3 * k1)) : rs + 0.5;
-  let r;
-  if (k1 < 0 && rs >= hi * (1 + k1 * hi * hi)) {
-    r = hi;
-  } else {
-    for (let i = 0; i < 24; i++) {
-      const mid = 0.5 * (lo + hi);
-      if (mid * (1 + k1 * mid * mid) < rs) lo = mid;
-      else hi = mid;
-    }
-    r = 0.5 * (lo + hi);
-  }
-  const scale = r / rs;
-  return [sx * scale, sy * scale];
-}
-
-// Draw default 256x256 barrel-distorted camera checkerboard matching main.c generate_checker_grid_image()
-function drawDefaultCalibrationImage(ctx) {
-  const img = ctx.createImageData(IMG_W, IMG_H);
-  const data = img.data;
-  for (let y = 0; y < IMG_H; y++) {
-    const sy = (y - 128) / 128;
-    for (let x = 0; x < IMG_W; x++) {
-      const sx = (x - 128) / 128;
-      const [ox, oy] = barrelUnmapNorm(sx, sy, CAM_BARREL_K1);
-      const ix = Math.floor(ox * 128 + 128.5);
-      const iy = Math.floor(oy * 128 + 128.5);
-
-      const checker = (((ix >> 5) + (iy >> 5)) & 1) !== 0;
-      let r = checker ? 205 : 38;
-      let g = checker ? 215 : 52;
-      let b = checker ? 225 : 72;
-      if (ix >= 24 && ix <= 231 && iy >= 24 && iy <= 231) {
-        if (ix < 29 || ix > 226 || iy < 29 || iy > 226) {
-          r = 35; g = 175; b = 235;
-        }
-      }
-      const dx = ix - 128;
-      const dy = iy - 128;
-      const d2 = dx * dx + dy * dy;
-      if (d2 >= 1800 && d2 <= 2600) {
-        r = 240; g = 140; b = 50;
-      }
-      const idx = (y * IMG_W + x) * 4;
-      data[idx] = r;
-      data[idx + 1] = g;
-      data[idx + 2] = b;
-      data[idx + 3] = 255;
-    }
-  }
-  ctx.putImageData(img, 0, 0);
 }
 
 // Pure-JS saddle-corner checkerboard detector with sub-pixel centroid & linear border extrapolation
@@ -177,41 +157,126 @@ export default function GridAlignerMeshPane() {
   const rawRegs = regsCtx?.effectiveRegisters || regsCtx?.registers || dashboard?.registers || [];
 
   const alignRegs = {};
+  const gpioRegs = {};
   if (Array.isArray(rawRegs)) {
     for (const r of rawRegs) {
-      if (r && r.deviceName === 'align_ctrl0' && r.name) {
+      if (!r || !r.name) continue;
+      if (r.deviceName === 'align_ctrl0') {
         alignRegs[r.name] = r;
+      } else if (r.deviceName === 'gpio0') {
+        gpioRegs[r.name] = r;
       }
     }
-  } else if (rawRegs && typeof rawRegs === 'object' && rawRegs.align_ctrl0) {
-    Object.assign(alignRegs, rawRegs.align_ctrl0);
+  } else if (rawRegs && typeof rawRegs === 'object') {
+    if (rawRegs.align_ctrl0) Object.assign(alignRegs, rawRegs.align_ctrl0);
+    if (rawRegs.gpio0) Object.assign(gpioRegs, rawRegs.gpio0);
   }
+  const videoModeOn = (readSigned32(gpioRegs, 'GPIO_DATA', 0) & (1 << 6)) !== 0;
 
   const [flags, setFlags] = useState(1 | FLAG_MESH_EN);
   const [mesh, setMesh] = useState(makeIdentityMesh);
   const [zoom, setZoom] = useState(100); // % relative to current pane Fit size (50..400)
   const [fitSize, setFitSize] = useState(280);
   const [hoverIdx, setHoverIdx] = useState(-1);
-  const [statusMsg, setStatusMsg] = useState('Drag any 9x9 node to adjust local warp (undock for large view)');
+  const [srcVersion, setSrcVersion] = useState(0);
+  const [statusMsg, setStatusMsg] = useState('Reading src_mem (256x256)...');
 
   const viewportRef = useRef(null);
   const canvasRef = useRef(null);
-  const bgCanvasRef = useRef(null);
+  const srcCanvasRef = useRef(null);
   const dragRef = useRef({ active: false, idx: -1 });
   const lastEmitRef = useRef(0);
+  const fetchingRef = useRef(false);
+  const pendingFetchRef = useRef(null); // { seq, label }
+  const lastFetchedSeqRef = useRef(null);
+  const mountedRef = useRef(true);
   const meshRef = useRef(mesh);
   meshRef.current = mesh;
+  const flagsRef = useRef(flags);
+  flagsRef.current = flags;
+  const srcSeqRef = useRef(0);
+  const hasSrcSeq = alignRegs.SRC_SEQ !== undefined;
+  const curSrcSeq = hasSrcSeq ? (readSigned32(alignRegs, 'SRC_SEQ', 0) >>> 0) : null;
+  if (curSrcSeq !== null) srcSeqRef.current = curSrcSeq;
 
-  // Build offscreen 256x256 calibration image once
-  useEffect(() => {
-    if (!bgCanvasRef.current) {
+  const ensureSrcCanvas = () => {
+    if (!srcCanvasRef.current) {
       const c = document.createElement('canvas');
       c.width = IMG_W;
       c.height = IMG_H;
-      drawDefaultCalibrationImage(c.getContext('2d'));
-      bgCanvasRef.current = c;
+      srcCanvasRef.current = c;
     }
+    return srcCanvasRef.current;
+  };
+
+  // Single Source of Truth: pull raw XRGB32 bytes directly from SHM src_mem
+  const fetchSrcMem = async (seq, label) => {
+    if (fetchingRef.current) {
+      pendingFetchRef.current = { seq, label };
+      return;
+    }
+    fetchingRef.current = true;
+    try {
+      const resp = await fetch(`/api/shm/read?deviceName=src_mem&offset=0&length=${IMG_BYTES}`, {
+        cache: 'no-store'
+      });
+      if (!resp.ok) {
+        if (mountedRef.current) {
+          setStatusMsg(`src_mem read failed (${resp.status})`);
+        }
+        return;
+      }
+      const buf = await resp.arrayBuffer();
+      if (!mountedRef.current) return;
+      if (drawXrgb32ToCanvas(ensureSrcCanvas(), buf)) {
+        if (seq !== null && seq !== undefined) {
+          lastFetchedSeqRef.current = seq;
+        }
+        setSrcVersion((v) => v + 1);
+        if (label) {
+          setStatusMsg(label);
+        } else if (seq !== null && seq !== undefined) {
+          setStatusMsg(`Synced src_mem (256x256, seq=#${seq})`);
+        } else {
+          setStatusMsg('Synced src_mem (256x256)');
+        }
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setStatusMsg(`src_mem read error: ${err.message}`);
+      }
+    } finally {
+      fetchingRef.current = false;
+      const pending = pendingFetchRef.current;
+      pendingFetchRef.current = null;
+      if (pending && mountedRef.current) {
+        fetchSrcMem(pending.seq, pending.label);
+      }
+    }
+  };
+
+  useEffect(() => {
+    mountedRef.current = true;
+    fetchSrcMem(curSrcSeq, null);
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
+
+  // Re-fetch src_mem whenever main.c or another tab bumps SRC_SEQ in still mode.
+  // While GPIO B6 (video mode) is ON, hold the current calibration frame in Mesh Editor.
+  useEffect(() => {
+    if (videoModeOn) return;
+    if (curSrcSeq === null) return;
+    if (lastFetchedSeqRef.current === curSrcSeq) return;
+    fetchSrcMem(curSrcSeq, null);
+  }, [curSrcSeq, videoModeOn]);
+
+  useEffect(() => {
+    if (videoModeOn && srcVersion > 0) {
+      setStatusMsg('Calibration frame held (GPIO B6 video playing on HDMI)');
+    }
+  }, [videoModeOn]);
 
   // Automatically track available pane size so undocking/maximizing scales the entire image + mesh
   useEffect(() => {
@@ -243,7 +308,8 @@ export default function GridAlignerMeshPane() {
 
   useEffect(() => {
     if (!alignRegs || Object.keys(alignRegs).length === 0) return;
-    setFlags(readSigned32(alignRegs, 'FLAGS', 1 | FLAG_MESH_EN) >>> 0);
+    const nextFlags = readSigned32(alignRegs, 'FLAGS', 1 | FLAG_MESH_EN) >>> 0;
+    setFlags(nextFlags);
     if (!dragRef.current.active) {
       const nextMesh = makeIdentityMesh();
       for (let gy = 0; gy < MESH_N; gy++) {
@@ -278,6 +344,7 @@ export default function GridAlignerMeshPane() {
   const displayPx = Math.max(120, Math.round(fitSize * (zoom / 100)));
   const meshOn = (flags & FLAG_MESH_EN) !== 0;
   const bypassOn = (flags & FLAG_BYPASS) !== 0;
+  const extSrcOn = (flags & FLAG_EXT_SRC) !== 0;
 
   // Single Source of Truth for displayed & hit-test node coordinates in 256x256 space
   const EDGE_PAD = 3;
@@ -296,17 +363,10 @@ export default function GridAlignerMeshPane() {
     };
   };
 
-  // Render HiDPI vector-crisp mesh overlay over the 256x256 calibration image
+  // Render HiDPI vector-crisp mesh overlay over the src_mem image
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
-    if (!bgCanvasRef.current) {
-      const c = document.createElement('canvas');
-      c.width = IMG_W;
-      c.height = IMG_H;
-      drawDefaultCalibrationImage(c.getContext('2d'));
-      bgCanvasRef.current = c;
-    }
 
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const backingPx = Math.min(2048, Math.max(IMG_W, Math.round(displayPx * dpr)));
@@ -320,8 +380,13 @@ export default function GridAlignerMeshPane() {
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, backingPx, backingPx);
 
-    ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(bgCanvasRef.current, 0, 0, backingPx, backingPx);
+    if (srcCanvasRef.current && srcVersion > 0) {
+      ctx.imageSmoothingEnabled = false;
+      ctx.drawImage(srcCanvasRef.current, 0, 0, backingPx, backingPx);
+    } else {
+      ctx.fillStyle = '#0f172a';
+      ctx.fillRect(0, 0, backingPx, backingPx);
+    }
 
     if (bypassOn) {
       ctx.fillStyle = 'rgba(15, 23, 42, 0.22)';
@@ -386,7 +451,7 @@ export default function GridAlignerMeshPane() {
       }
     }
     ctx.restore();
-  }, [mesh, flags, hoverIdx, displayPx, meshOn, bypassOn]);
+  }, [mesh, flags, hoverIdx, displayPx, meshOn, bypassOn, srcVersion]);
 
   const getCanvasCoords = (e) => {
     const canvas = canvasRef.current;
@@ -471,8 +536,11 @@ export default function GridAlignerMeshPane() {
   };
 
   const handleAutoDetect = () => {
-    if (!bgCanvasRef.current) return;
-    const res = detectCheckerboardMesh(bgCanvasRef.current);
+    if (!srcCanvasRef.current || srcVersion === 0) {
+      setStatusMsg('src_mem not ready yet');
+      return;
+    }
+    const res = detectCheckerboardMesh(srcCanvasRef.current);
     setMesh(res.mesh);
     const nextFlags = flags | FLAG_MESH_EN;
     setFlags(nextFlags);
@@ -489,16 +557,47 @@ export default function GridAlignerMeshPane() {
 
   const handleLoadImage = (e) => {
     const file = e.target.files && e.target.files[0];
-    if (!file || !bgCanvasRef.current) return;
+    if (!file) return;
     const url = URL.createObjectURL(file);
     const img = new Image();
-    img.onload = () => {
-      bgCanvasRef.current.getContext('2d').drawImage(img, 0, 0, IMG_W, IMG_H);
+    img.onload = async () => {
+      const tmp = document.createElement('canvas');
+      tmp.width = IMG_W;
+      tmp.height = IMG_H;
+      tmp.getContext('2d').drawImage(img, 0, 0, IMG_W, IMG_H);
       URL.revokeObjectURL(url);
-      setMesh((m) => m.slice());
-      setStatusMsg(`Loaded ${file.name} (256x256 guide)`);
+      setStatusMsg(`Uploading ${file.name} -> src_mem...`);
+      try {
+        const b64 = canvasToXrgb32Base64(tmp);
+        const resp = await fetch('/api/shm/write', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ deviceName: 'src_mem', offset: 0, data: b64 })
+        });
+        if (!resp.ok) {
+          const err = await resp.json().catch(() => ({}));
+          setStatusMsg(`Upload failed: ${err.error || resp.status}`);
+          return;
+        }
+        const nextFlags = flagsRef.current | FLAG_EXT_SRC;
+        const nextSeq = (srcSeqRef.current + 1) >>> 0;
+        srcSeqRef.current = nextSeq;
+        setFlags(nextFlags);
+        writeRegs({ FLAGS: nextFlags, SRC_SEQ: nextSeq });
+        await fetchSrcMem(nextSeq, `Loaded ${file.name} -> src_mem (256x256, seq=#${nextSeq})`);
+      } catch (err) {
+        setStatusMsg(`Upload error: ${err.message}`);
+      }
     };
     img.src = url;
+    e.target.value = '';
+  };
+
+  const handleRestoreBuiltin = () => {
+    const nextFlags = flagsRef.current & ~FLAG_EXT_SRC;
+    setFlags(nextFlags);
+    writeReg('FLAGS', nextFlags);
+    setStatusMsg('Restoring built-in image from firmware...');
   };
 
   const handleResetMesh = () => {
@@ -528,7 +627,6 @@ export default function GridAlignerMeshPane() {
       fontFamily: 'Inter, sans-serif', overflow: 'hidden'
     }
   },
-    // Top Toolbar matching F-BB pane convention: title/actions left, zoom slider right
     React.createElement('div', {
       style: {
         padding: '6px 10px', backgroundColor: '#0f172a',
@@ -563,6 +661,12 @@ export default function GridAlignerMeshPane() {
           'Load Image',
           React.createElement('input', { type: 'file', accept: 'image/*', onChange: handleLoadImage, style: { display: 'none' } })
         ),
+        extSrcOn ? React.createElement('button', {
+          type: 'button',
+          onClick: handleRestoreBuiltin,
+          title: 'Switch back from uploaded image to built-in checkerboard',
+          style: { ...btnBase, border: '1px solid #d97706', backgroundColor: '#78350f', color: '#fef3c7' }
+        }, 'Built-in') : null,
         React.createElement('button', {
           type: 'button',
           onClick: () => {
@@ -579,7 +683,6 @@ export default function GridAlignerMeshPane() {
           }
         }, bypassOn ? 'Original (Bypass)' : 'Filters: ON')
       ),
-      // Top-right Zoom Slider matching GenericPeripheralPane / HDMI Output
       React.createElement('div', {
         style: { display: 'flex', alignItems: 'center', gap: '5px', marginLeft: 'auto' }
       },
@@ -612,7 +715,6 @@ export default function GridAlignerMeshPane() {
         backgroundColor: '#451a03', color: '#fde68a', borderBottom: '1px solid #92400e'
       }
     }, 'Bypass Active — All filters & 9x9 mesh temporarily OFF (values preserved)') : null,
-    // Full-pane responsive viewport (automatically scales when undocked/maximized!)
     React.createElement('div', {
       ref: viewportRef,
       onWheel: (e) => {

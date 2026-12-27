@@ -8,6 +8,7 @@ const FLAG_BILINEAR = 1;
 const FLAG_XOR_GUIDE = 2;
 const FLAG_BYPASS = 4;
 const FLAG_MESH_EN = 8;
+const FLAG_EXT_SRC = 16;
 
 function readSigned32(regMap, name, fallback = 0) {
   const entry = regMap && regMap[name];
@@ -113,7 +114,8 @@ export default function GridAlignerControlPane() {
   };
 
   const handleResetAll = () => {
-    const defFlags = FLAG_BILINEAR | FLAG_MESH_EN;
+    // Preserve FLAG_EXT_SRC so Reset All clears filters/mesh/guide without discarding a user-loaded image
+    const defFlags = FLAG_BILINEAR | FLAG_MESH_EN | (flags & FLAG_EXT_SRC);
     setK1(0); setK2(0); setK3(0); setKsX(0); setKsY(0); setRot(0); setFlags(defFlags);
     setOffR(0); setOffG(0); setOffB(0); setSharp(0); setMosaic(0);
     setGuideX(128); setGuideY(128);
@@ -215,7 +217,7 @@ export default function GridAlignerControlPane() {
         React.createElement('button', {
           type: 'button',
           onClick: handleResetAll,
-          title: 'Reset all GridAligner registers and 9x9 mesh',
+          title: 'Reset all filters, guide center, and 9x9 mesh (keeps loaded image)',
           style: btnBase
         }, 'Reset All')
       )

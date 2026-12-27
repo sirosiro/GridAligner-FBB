@@ -30,13 +30,15 @@ F-BB コア（`FPGA-BoardlessBench`）への具象名混入・改変はゼロを
 | `0x0C` | `KS_X_Q12` | `int32` | 水平台形補正係数 (`4096 = 1.0`, UI 範囲 `-0.6..+0.6`) |
 | `0x10` | `KS_Y_Q12` | `int32` | 垂直台形補正係数 (`4096 = 1.0`, UI 範囲 `-0.6..+0.6`) |
 | `0x14` | `ROT_DEG` | `int32` | 回転角 (UI 範囲 `-180..+180` 度) |
-| `0x18` | `FLAGS` | `uint32` | bit 0: 双線形補間有効 (既定 `1`, `MOSAIC > 0` 時は自動バイパス), bit 1: XOR クロスヘアガイド, bit 2: **BYPASS**（非破壊の全フィルター一時 OFF）, bit 3: `9×9` メッシュ有効 (既定 `1`) |
+| `0x18` | `FLAGS` | `uint32` | bit 0: 双線形補間有効 (既定 `1`, `MOSAIC > 0` 時は自動バイパス), bit 1: XOR クロスヘアガイド, bit 2: **BYPASS**（非破壊の全フィルター一時 OFF）, bit 3: `9×9` メッシュ有効 (既定 `1`), bit 4: **EXT_SRC**（外部画像保持フラグ。`1` の間は `src_mem` を内蔵画像／動画で上書きしない） |
 | `0x1C` | `FRAME_SEQ` | `uint32` | **SHM RW カウンタ**（`main.c` がフレーム完了後に SHM 上で直接インクリメント。`vfpga_top.v` では未デコードでリードは `0xdeadbeef`） |
 | `0x20` | `OFFSET_R` | `int32` | RGB 補正 R オフセット (UI 範囲 `-128..+127`) |
 | `0x24` | `OFFSET_G` | `int32` | RGB 補正 G オフセット (UI 範囲 `-128..+127`) |
 | `0x28` | `OFFSET_B` | `int32` | RGB 補正 B オフセット (UI 範囲 `-128..+127`) |
 | `0x2C` | `SHARPNESS` | `int32` | 4 近傍ラプラシアン (UI 範囲 `-16`=ぼかし .. `0` .. `+48`=シャープ) |
 | `0x30` | `MOSAIC` | `uint32` | モザイクブロック (`0`=1×1 OFF .. `4`=16×16、RTL 側でハードウェアクランプあり) |
+| `0x34` | `GUIDE_XY` | `uint32` | XOR クロスヘアガイド中心座標 (`{guide_y[7:0] << 16 | guide_x[7:0]}`、既定 `(128, 128)`) |
+| `0x38` | `SRC_SEQ` | `uint32` | **SHM RW カウンタ**（`src_mem` 更新時に FW または DPPA ペインがインクリメント。`main.c` の外部画像更新検知および `ga-mesh-pane` の `GET /api/shm/read` 同期に使用。RTL 未デコード） |
 | `0x100`〜`0x240` | `M00`〜`M88` | `uint32[81]` | `9×9` メッシュ制御点変位配列（行優先 `idx = gy * 9 + gx`、`{dy_q10[15:0], dx_q10[15:0]}` の符号付き Q1.10 ペア） |
 
 *(※ `vfpga_top.v` 側で値域クランプを行うのは `MOSAIC` (`0..4`) のみで、他レジスタの範囲および `FLAGS` 上位ビット・メッシュ変位の制限は DPPA UI / PS 側で制御しています。)*
@@ -77,7 +79,7 @@ flowchart LR
 
 - **全段の実行先**: `k1/k2/k3` レンズ補正・キーストーン・回転・`9×9` メッシュ変位補間・モザイク・双線形補間・シャープネス／ぼかし・RGB オフセット・XOR クロスヘアガイド・非破壊バイパス Mux のすべてが **Verilator 上の Verilog RTL** で実行される（`main.c` は入力フレーム生成と一致検証のみを担当し、動画モード `GPIO B6 = ON` では一致検証ループも省略する）。
 - **HDMI / DPPA ペイン分離（独立ドッキング解除対応）**:
-  - **GridAligner Mesh Editor (`ga-mesh-pane`)**: `ResizeObserver` 追従のフルペイン HiDPI `<canvas>` 上で `9×9` メッシュ制御点のマウスドラッグ微調整、チェッカーボード自動検出（`Auto-Detect`）、`Mesh: ON/OFF`（OFF 時は線・制御点を完全非表示）、画像読み込み（`Load Image`）、非破壊 `Bypass` トグル、右上ズームスライダー（`50%〜400%` / `Fit`）を担当する。ドッキング解除・最大化すると画像とメッシュ全体がウィンドウサイズに追従して拡大される。
+  - **GridAligner Mesh Editor (`ga-mesh-pane`)**: `src_mem` を唯一の正本（Single Source of Truth）とし、F-BB 汎用の `GET /api/shm/read` から生 XRGB32 バイト列を取得して描画する（内蔵画像の二重生成コードやモジュール側キャッシュは保持しない）。静止画モード（`GPIO B6 = OFF`）では `SRC_SEQ`（`0x38`）変化でリロード・ポップアウト・`Built-in` 復帰・外部画像読込（`POST /api/shm/write`）を自動同期し、動画モード（`GPIO B6 = ON`）中は直前の校正フレームをそのまま固定表示して `HDMI Output` のみ動画を更新する（`Live`/`Freeze` ボタン不要）。`ResizeObserver` 追従のフルペイン HiDPI `<canvas>` 上で `9×9` メッシュ制御点のマウスドラッグ微調整、`Auto-Detect`、`Mesh: ON/OFF`、非破壊 `Bypass` トグル、右上ズームスライダー（`50%〜400%` / `Fit`）を提供する。
   - **GridAligner Controls (`ga-control-pane`)**: `k1/k2/k3`・`Keystone`・`Rotation`・`RGB`・`Sharpness`・`Mosaic`・`Bilinear`・`XOR Guide`・非破壊 `Bypass`・`Reset All` のスライダー／トグル群を独立ペインで提供する。
   - **HDMI Output (`hdmiOutput`)**: RTL 適用後の `After` 画像（`256×256` 非圧縮 BMP、約 192 KiB）のみを表示して検証に専念する。
 - **PS チェッカーボード自動検出ヘルパー (`scripts/detect_checkerboard.py`)**:
@@ -87,4 +89,4 @@ flowchart LR
 ## 6. フェーズ計画
 - **Phase 1（完了）**: `k1/k2/k3` レンズ補正先行 → キーストーン・回転 → モザイク・双線形補間・シャープネス・RGB・XOR ガイド RTL。
 - **Phase 2（完了）**: `256×256` 化 + アドレスマップ再配置 + `9×9` メッシュ配列 RTL（`M00`〜`M88`）+ 非破壊 `Bypass`（`FLAGS[2]`）+ `GridAligner Studio` 専用 DPPA ペイン（`<canvas>` ドラッグ・画像読み込み・`After` 専用 HDMI）。
-- **Phase 3（初期実装完了）**: ブラウザ内 JS および PS Python ヘルパー（`scripts/detect_checkerboard.py`）によるチェッカーボード交点自動検出・`9×9` メッシュ生成。今後の拡張候補として、歪みの大きい実写画像向けのサブピクセル精密化・Smooth Warp 最適化を想定。
+- **Phase 3（初期実装完了）**: ブラウザ内 JS および PS Python ヘルパー（`scripts/detect_checkerboard.py`）によるチェッカーボード交点自動検出・`9×9` メッシュ生成。今後の拡張候補として、動画ファイル読込時のフレーム選択スライダー（スライダーを操作しない限り Mesh Editor 側を固定表示する運用）、および歪みの大きい実写画像向けのサブピクセル精密化・Smooth Warp 最適化を想定。
