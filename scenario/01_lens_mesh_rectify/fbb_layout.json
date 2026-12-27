@@ -42,7 +42,8 @@
                                     "type": "leaf",
                                     "data": {
                                         "views": [
-                                            "hdmiOutput"
+                                            "hdmiOutput",
+                                            "transactionLogger"
                                         ],
                                         "activeView": "hdmiOutput",
                                         "id": "5"
@@ -82,24 +83,24 @@
                                     "type": "leaf",
                                     "data": {
                                         "views": [
-                                            "registerTracer"
+                                            "registerTracer",
+                                            "uartTerminal_uart0"
                                         ],
-                                        "activeView": "registerTracer",
+                                        "activeView": "uartTerminal_uart0",
                                         "id": "1"
                                     },
-                                    "size": 924
+                                    "size": 1489
                                 },
                                 {
                                     "type": "leaf",
                                     "data": {
                                         "views": [
-                                            "uartTerminal_uart0",
                                             "chaosEngine"
                                         ],
-                                        "activeView": "uartTerminal_uart0",
+                                        "activeView": "chaosEngine",
                                         "id": "4"
                                     },
-                                    "size": 1086
+                                    "size": 521
                                 }
                             ],
                             "size": 557
@@ -146,6 +147,14 @@
                 "_componentName": "hdmiOutput"
             },
             "title": "HDMI Output (After - RTL)"
+        },
+        "transactionLogger": {
+            "id": "transactionLogger",
+            "contentComponent": "transactionLogger",
+            "params": {
+                "_componentName": "transactionLogger"
+            },
+            "title": "Transaction Logger"
         },
         "canAnalyzer": {
             "id": "canAnalyzer",
@@ -197,7 +206,7 @@
             "title": "Chaos & Fault Injection"
         }
     },
-    "activeGroup": "3",
+    "activeGroup": "5",
     "_fbb_pane_state": {
         "tracer": {
             "selectedGroup": "ALL",
