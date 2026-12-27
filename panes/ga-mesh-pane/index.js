@@ -1,4 +1,4 @@
-// @intent:responsibility GridAligner-FBB Mesh Editor DPPA pane (reads src_mem directly via GET /api/shm/read as Single Source of Truth; responsive full-pane 9x9 mesh drag, top-right zoom slider, HiDPI rendering, auto-detect, load image, non-destructive Bypass)
+// @intent:responsibility GridAligner-FBB Mesh Editor DPPA pane (src_mem Single Source of Truth via GET /api/shm/read; built-in clip & external video/image Load Media with aspect-ratio-preserving Fit letterbox, bottom-edge full-width frame/time slider, 9x9 mesh drag, auto-detect, non-destructive Bypass)
 export const minApiVersion = 1;
 
 const IMG_W = 256;
@@ -9,10 +9,23 @@ const CELL_PX = 32; // 256 / 8 cells
 const NORM_PER_PX = 8; // Q1.10 normalized units per pixel at 256x256
 const MAX_DISP_Q10 = 1024;
 const BUILTIN_FRAME_COUNT = 64; // builtin_drive.rle: 0..15 checkerboard, 16..63 drive
+const EXT_VIDEO_INTERVAL_MS = 100; // ~10 fps playback upload into src_mem
 
 const FLAG_BYPASS = 4;
 const FLAG_MESH_EN = 8;
 const FLAG_EXT_SRC = 16;
+
+function drawMediaFitLetterbox(ctx, el, srcW, srcH) {
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, 0, IMG_W, IMG_H);
+  if (!srcW || !srcH) return;
+  const scale = Math.min(IMG_W / srcW, IMG_H / srcH);
+  const dstW = Math.round(srcW * scale);
+  const dstH = Math.round(srcH * scale);
+  const dx = Math.floor((IMG_W - dstW) * 0.5);
+  const dy = Math.floor((IMG_H - dstH) * 0.5);
+  ctx.drawImage(el, 0, 0, srcW, srcH, dx, dy, dstW, dstH);
+}
 
 function canvasToXrgb32Base64(canvas) {
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
@@ -177,6 +190,7 @@ export default function GridAlignerMeshPane() {
   const [flags, setFlags] = useState(1 | FLAG_MESH_EN);
   const [mesh, setMesh] = useState(makeIdentityMesh);
   const [frameIdx, setFrameIdx] = useState(0);
+  const [extVideoState, setExtVideoState] = useState({ active: false, duration: 0, time: 0, name: '' });
   const [zoom, setZoom] = useState(100); // % relative to current pane Fit size (50..400)
   const [fitSize, setFitSize] = useState(280);
   const [hoverIdx, setHoverIdx] = useState(-1);
@@ -191,6 +205,16 @@ export default function GridAlignerMeshPane() {
   const lastFrameEmitRef = useRef(0);
   const frameScrubRef = useRef(false);
   const frameIdxRef = useRef(0);
+  const extVideoElRef = useRef(null);
+  const extVideoUrlRef = useRef('');
+  const extVideoUploadingRef = useRef(false);
+  const extVideoTimeRef = useRef(0);
+  const extVideoScrubRef = useRef(false);
+  const pendingSeekRef = useRef(null); // { time, label }
+  const extVideoActiveRef = useRef(false);
+  extVideoActiveRef.current = extVideoState.active;
+  const videoModeOnRef = useRef(videoModeOn);
+  videoModeOnRef.current = videoModeOn;
   const fetchingRef = useRef(false);
   const pendingFetchRef = useRef(null); // { seq, label }
   const lastFetchedSeqRef = useRef(null);
@@ -560,45 +584,208 @@ export default function GridAlignerMeshPane() {
     setStatusMsg(`Auto-Detect: ${res.detected}/${res.total} inner corners snapped`);
   };
 
+  const releaseExtVideo = () => {
+    const v = extVideoElRef.current;
+    if (v) {
+      try { v.pause(); } catch (_) {}
+      v.removeAttribute('src');
+      try { v.load(); } catch (_) {}
+      extVideoElRef.current = null;
+    }
+    if (extVideoUrlRef.current) {
+      URL.revokeObjectURL(extVideoUrlRef.current);
+      extVideoUrlRef.current = '';
+    }
+    setExtVideoState({ active: false, duration: 0, time: 0, name: '' });
+  };
+
+  useEffect(() => {
+    return () => {
+      const v = extVideoElRef.current;
+      if (v) {
+        try { v.pause(); } catch (_) {}
+        v.removeAttribute('src');
+      }
+      if (extVideoUrlRef.current) {
+        URL.revokeObjectURL(extVideoUrlRef.current);
+        extVideoUrlRef.current = '';
+      }
+    };
+  }, []);
+
+  const uploadElementToSrcMem = async (el, srcW, srcH, syncMeshLabel) => {
+    const tmp = document.createElement('canvas');
+    tmp.width = IMG_W;
+    tmp.height = IMG_H;
+    drawMediaFitLetterbox(tmp.getContext('2d'), el, srcW, srcH);
+    const b64 = canvasToXrgb32Base64(tmp);
+    const resp = await fetch('/api/shm/write', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceName: 'src_mem', offset: 0, data: b64 })
+    });
+    if (!resp.ok) {
+      const err = await resp.json().catch(() => ({}));
+      throw new Error(err.error || `HTTP ${resp.status}`);
+    }
+    const nextFlags = flagsRef.current | FLAG_EXT_SRC;
+    const nextSeq = (srcSeqRef.current + 1) >>> 0;
+    srcSeqRef.current = nextSeq;
+    setFlags(nextFlags);
+    writeRegs({ FLAGS: nextFlags, SRC_SEQ: nextSeq });
+    if (syncMeshLabel) {
+      await fetchSrcMem(nextSeq, syncMeshLabel(nextSeq));
+    }
+  };
+
+  const seekAndUploadExtVideo = (targetSec, labelPrefix) => {
+    const v = extVideoElRef.current;
+    if (!v || !v.videoWidth || !v.videoHeight) return;
+    const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+    const clamped = Math.max(0, Math.min(dur > 0.02 ? dur - 0.02 : dur, targetSec));
+    extVideoTimeRef.current = clamped;
+    setExtVideoState((s) => ({ ...s, time: clamped }));
+
+    const doDrawAndUpload = async () => {
+      if (!mountedRef.current || extVideoElRef.current !== v) return;
+      if (extVideoUploadingRef.current) {
+        pendingSeekRef.current = { time: clamped, label: labelPrefix };
+        return;
+      }
+      if (v.readyState < 2) {
+        v.addEventListener('loadeddata', () => {
+          if (mountedRef.current && extVideoElRef.current === v) doDrawAndUpload();
+        }, { once: true });
+        return;
+      }
+      extVideoUploadingRef.current = true;
+      try {
+        await uploadElementToSrcMem(
+          v,
+          v.videoWidth,
+          v.videoHeight,
+          (seq) => `${labelPrefix || 'Video'} @ ${clamped.toFixed(2)}s -> src_mem (seq=#${seq})`
+        );
+      } catch (err) {
+        if (mountedRef.current) setStatusMsg(`Video frame upload error: ${err.message}`);
+      } finally {
+        extVideoUploadingRef.current = false;
+        const pending = pendingSeekRef.current;
+        pendingSeekRef.current = null;
+        if (pending && mountedRef.current && !videoModeOnRef.current) {
+          seekAndUploadExtVideo(pending.time, pending.label);
+        }
+      }
+    };
+
+    const needsSeek = Math.abs(v.currentTime - clamped) >= 0.005;
+    if (!needsSeek && v.readyState >= 2) {
+      doDrawAndUpload();
+    } else if (!needsSeek) {
+      v.addEventListener('loadeddata', () => {
+        if (mountedRef.current && extVideoElRef.current === v) doDrawAndUpload();
+      }, { once: true });
+    } else {
+      const onSeeked = () => {
+        v.removeEventListener('seeked', onSeeked);
+        doDrawAndUpload();
+      };
+      v.addEventListener('seeked', onSeeked, { once: true });
+      v.currentTime = clamped;
+    }
+  };
+
+  // External video playback loop when GPIO B6 = ON: stream frames into src_mem for HDMI Output,
+  // while Mesh Editor keeps holding the calibration frame selected by the slider.
+  useEffect(() => {
+    if (!extVideoState.active) return;
+    const v = extVideoElRef.current;
+    if (!v) return;
+    if (!videoModeOn) {
+      try { v.pause(); } catch (_) {}
+      seekAndUploadExtVideo(extVideoTimeRef.current, extVideoState.name || 'Video');
+      return;
+    }
+    let cancelled = false;
+    v.loop = true;
+    v.muted = true;
+    v.play().catch(() => {});
+    const timer = setInterval(async () => {
+      if (cancelled || !mountedRef.current || !videoModeOnRef.current) return;
+      if (extVideoUploadingRef.current || v.readyState < 2 || !v.videoWidth) return;
+      extVideoUploadingRef.current = true;
+      try {
+        await uploadElementToSrcMem(v, v.videoWidth, v.videoHeight, null);
+      } catch (_) {
+      } finally {
+        extVideoUploadingRef.current = false;
+      }
+    }, EXT_VIDEO_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [videoModeOn, extVideoState.active]);
+
   const handleLoadImage = (e) => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
+    e.target.value = '';
+    const isVideoFile = (file.type && file.type.startsWith('video/')) ||
+      /\.(mp4|webm|mov|m4v)$/i.test(file.name);
+
+    if (isVideoFile) {
+      releaseExtVideo();
+      const url = URL.createObjectURL(file);
+      extVideoUrlRef.current = url;
+      const v = document.createElement('video');
+      v.muted = true;
+      v.playsInline = true;
+      v.preload = 'auto';
+      v.loop = true;
+      extVideoElRef.current = v;
+      setStatusMsg(`Loading video ${file.name}...`);
+      v.onloadeddata = () => {
+        if (!mountedRef.current || extVideoElRef.current !== v) return;
+        const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : 0;
+        extVideoTimeRef.current = 0;
+        setExtVideoState({ active: true, duration: dur, time: 0, name: file.name });
+        seekAndUploadExtVideo(0, file.name);
+      };
+      v.onerror = () => {
+        if (mountedRef.current) setStatusMsg(`Unsupported video file: ${file.name}`);
+        releaseExtVideo();
+      };
+      v.src = url;
+      return;
+    }
+
+    releaseExtVideo();
     const url = URL.createObjectURL(file);
     const img = new Image();
     img.onload = async () => {
-      const tmp = document.createElement('canvas');
-      tmp.width = IMG_W;
-      tmp.height = IMG_H;
-      tmp.getContext('2d').drawImage(img, 0, 0, IMG_W, IMG_H);
       URL.revokeObjectURL(url);
       setStatusMsg(`Uploading ${file.name} -> src_mem...`);
       try {
-        const b64 = canvasToXrgb32Base64(tmp);
-        const resp = await fetch('/api/shm/write', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ deviceName: 'src_mem', offset: 0, data: b64 })
-        });
-        if (!resp.ok) {
-          const err = await resp.json().catch(() => ({}));
-          setStatusMsg(`Upload failed: ${err.error || resp.status}`);
-          return;
-        }
-        const nextFlags = flagsRef.current | FLAG_EXT_SRC;
-        const nextSeq = (srcSeqRef.current + 1) >>> 0;
-        srcSeqRef.current = nextSeq;
-        setFlags(nextFlags);
-        writeRegs({ FLAGS: nextFlags, SRC_SEQ: nextSeq });
-        await fetchSrcMem(nextSeq, `Loaded ${file.name} -> src_mem (256x256, seq=#${nextSeq})`);
+        await uploadElementToSrcMem(
+          img,
+          img.naturalWidth || img.width,
+          img.naturalHeight || img.height,
+          (seq) => `Loaded ${file.name} -> src_mem (256x256, seq=#${seq})`
+        );
       } catch (err) {
         setStatusMsg(`Upload error: ${err.message}`);
       }
     };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      setStatusMsg(`Unsupported image file: ${file.name}`);
+    };
     img.src = url;
-    e.target.value = '';
   };
 
   const handleRestoreBuiltin = () => {
+    releaseExtVideo();
     const nextFlags = flagsRef.current & ~FLAG_EXT_SRC;
     setFlags(nextFlags);
     writeReg('FLAGS', nextFlags);
@@ -682,9 +869,12 @@ export default function GridAlignerMeshPane() {
           }
         }, meshOn ? 'Mesh: ON' : 'Mesh: OFF'),
         React.createElement('button', { type: 'button', onClick: handleResetMesh, style: btnBase }, 'Reset Mesh'),
-        React.createElement('label', { style: { ...btnBase, display: 'inline-block' } },
-          'Load Image',
-          React.createElement('input', { type: 'file', accept: 'image/*', onChange: handleLoadImage, style: { display: 'none' } })
+        React.createElement('label', {
+          title: 'Load still image (.png/.jpg/.bmp) or video (.mp4/.webm/.mov) — aspect-ratio Fit (letterbox)',
+          style: { ...btnBase, display: 'inline-block' }
+        },
+          'Load Media',
+          React.createElement('input', { type: 'file', accept: 'image/*,video/*', onChange: handleLoadImage, style: { display: 'none' } })
         ),
         extSrcOn ? React.createElement('button', {
           type: 'button',
@@ -774,8 +964,8 @@ export default function GridAlignerMeshPane() {
         }
       })
     ),
-    // Full-width bottom-edge frame slider: shown only when current source is video (hidden for still images)
-    !extSrcOn ? React.createElement('div', {
+    // Full-width bottom-edge frame/time slider: shown whenever current source is video (built-in or external), hidden for still images
+    (!extSrcOn || extVideoState.active) ? React.createElement('div', {
       style: {
         padding: '5px 10px',
         backgroundColor: '#0f172a',
@@ -789,48 +979,87 @@ export default function GridAlignerMeshPane() {
         style: {
           fontSize: '10px', fontFamily: 'monospace', fontWeight: 600,
           color: videoModeOn ? '#64748b' : '#38bdf8',
-          minWidth: '58px', whiteSpace: 'nowrap'
+          minWidth: extVideoState.active ? '84px' : '58px',
+          whiteSpace: 'nowrap'
         }
-      }, `${String(frameIdx).padStart(2, '0')} / ${BUILTIN_FRAME_COUNT - 1}`),
-      React.createElement('input', {
-        type: 'range',
-        min: 0,
-        max: BUILTIN_FRAME_COUNT - 1,
-        step: 1,
-        value: frameIdx,
-        disabled: videoModeOn,
-        'aria-label': 'Video frame slider',
-        title: videoModeOn
-          ? 'Turn GPIO B6 OFF to scrub frames'
-          : 'Select frame from built-in video (0..15: checkerboard, 16..63: drive)',
-        onPointerDown: () => { frameScrubRef.current = true; },
-        onChange: (e) => {
-          frameScrubRef.current = true;
-          emitFrameSeek(Number(e.target.value), false);
-        },
-        onPointerUp: (e) => {
-          frameScrubRef.current = false;
-          emitFrameSeek(Number(e.currentTarget.value), true);
-        },
-        onKeyUp: (e) => {
-          frameScrubRef.current = false;
-          emitFrameSeek(Number(e.currentTarget.value), true);
-        },
-        onBlur: () => {
-          if (frameScrubRef.current) {
-            frameScrubRef.current = false;
-            emitFrameSeek(frameIdxRef.current, true);
-          }
-        },
-        style: {
-          flex: 1,
-          minWidth: 0,
-          accentColor: '#38bdf8',
-          cursor: videoModeOn ? 'not-allowed' : 'pointer',
-          opacity: videoModeOn ? 0.5 : 1,
-          margin: 0
-        }
-      })
+      }, extVideoState.active
+        ? `${extVideoState.time.toFixed(1)}s / ${extVideoState.duration.toFixed(1)}s`
+        : `${String(frameIdx).padStart(2, '0')} / ${BUILTIN_FRAME_COUNT - 1}`),
+      extVideoState.active
+        ? React.createElement('input', {
+            type: 'range',
+            min: 0,
+            max: Math.max(0.05, extVideoState.duration),
+            step: 0.05,
+            value: Math.min(extVideoState.time, extVideoState.duration),
+            disabled: videoModeOn,
+            'aria-label': 'Video frame slider',
+            title: videoModeOn
+              ? 'Turn GPIO B6 OFF to scrub video'
+              : `Scrub ${extVideoState.name || 'video'} (aspect-ratio Fit)`,
+            onPointerDown: () => { extVideoScrubRef.current = true; },
+            onChange: (e) => {
+              const t = Number(e.target.value);
+              extVideoTimeRef.current = t;
+              setExtVideoState((s) => ({ ...s, time: t }));
+              if (!extVideoScrubRef.current) seekAndUploadExtVideo(t, extVideoState.name);
+            },
+            onPointerUp: (e) => {
+              extVideoScrubRef.current = false;
+              seekAndUploadExtVideo(Number(e.currentTarget.value), extVideoState.name);
+            },
+            onKeyUp: (e) => {
+              extVideoScrubRef.current = false;
+              seekAndUploadExtVideo(Number(e.currentTarget.value), extVideoState.name);
+            },
+            style: {
+              flex: 1,
+              minWidth: 0,
+              accentColor: '#38bdf8',
+              cursor: videoModeOn ? 'not-allowed' : 'pointer',
+              opacity: videoModeOn ? 0.5 : 1,
+              margin: 0
+            }
+          })
+        : React.createElement('input', {
+            type: 'range',
+            min: 0,
+            max: BUILTIN_FRAME_COUNT - 1,
+            step: 1,
+            value: frameIdx,
+            disabled: videoModeOn,
+            'aria-label': 'Video frame slider',
+            title: videoModeOn
+              ? 'Turn GPIO B6 OFF to scrub frames'
+              : 'Select frame from built-in video (0..15: checkerboard, 16..63: drive)',
+            onPointerDown: () => { frameScrubRef.current = true; },
+            onChange: (e) => {
+              frameScrubRef.current = true;
+              emitFrameSeek(Number(e.target.value), false);
+            },
+            onPointerUp: (e) => {
+              frameScrubRef.current = false;
+              emitFrameSeek(Number(e.currentTarget.value), true);
+            },
+            onKeyUp: (e) => {
+              frameScrubRef.current = false;
+              emitFrameSeek(Number(e.currentTarget.value), true);
+            },
+            onBlur: () => {
+              if (frameScrubRef.current) {
+                frameScrubRef.current = false;
+                emitFrameSeek(frameIdxRef.current, true);
+              }
+            },
+            style: {
+              flex: 1,
+              minWidth: 0,
+              accentColor: '#38bdf8',
+              cursor: videoModeOn ? 'not-allowed' : 'pointer',
+              opacity: videoModeOn ? 0.5 : 1,
+              margin: 0
+            }
+          })
     ) : null,
     React.createElement('div', {
       style: {
@@ -839,8 +1068,11 @@ export default function GridAlignerMeshPane() {
         display: 'flex', justifyContent: 'space-between', alignItems: 'center'
       }
     },
-      React.createElement('span', null, statusMsg),
-      React.createElement('span', { style: { color: '#64748b' } }, `${displayPx}x${displayPx}px`)
+      React.createElement('span', {
+        title: statusMsg,
+        style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0, flex: 1, marginRight: '8px' }
+      }, statusMsg),
+      React.createElement('span', { style: { color: '#64748b', flexShrink: 0 } }, `${displayPx}x${displayPx}px`)
     )
   );
 }

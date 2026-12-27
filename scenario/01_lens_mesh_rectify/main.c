@@ -872,6 +872,12 @@ int main(int argc, char **argv) {
                         printf("[RTL Update] (video) k1=%.4f rot=%d flags=0x%X mos=%u\n",
                                cur_p.k1_q16 / 65536.0, cur_p.rot_deg, cur_p.flags, cur_p.mosaic);
                     }
+                } else if (video_on && ext_src) {
+                    /* External video playback: preserve src_mem uploaded by browser & skip CPU verify loop */
+                    if (run_rectify_frame_ex(dma, ctrl, src, dst, false, 0u, false, &mm) && params_changed) {
+                        printf("[RTL Update] (ext_video) k1=%.4f rot=%d flags=0x%X mos=%u\n",
+                               cur_p.k1_q16 / 65536.0, cur_p.rot_deg, cur_p.flags, cur_p.mosaic);
+                    }
                 } else {
                     if (run_rectify_frame(dma, ctrl, src, dst, &mm)) {
                         if (ext_updated) {
