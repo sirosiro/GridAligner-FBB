@@ -728,7 +728,8 @@ export default function GridAlignerMeshPane() {
     v.loop = true;
     v.muted = !audioOnRef.current;
     v.play().catch(() => {});
-    const timer = setInterval(async () => {
+
+    const tickUpload = async () => {
       if (cancelled || !mountedRef.current || !videoModeOnRef.current) return;
       if (extVideoUploadingRef.current || v.readyState < 2 || !v.videoWidth) return;
       extVideoUploadingRef.current = true;
@@ -738,10 +739,30 @@ export default function GridAlignerMeshPane() {
       } finally {
         extVideoUploadingRef.current = false;
       }
-    }, EXT_VIDEO_INTERVAL_MS);
+    };
+
+    // Use an inline Web Worker timer so playback upload cadence is less affected when
+    // another monitor/window has focus (falls back to setInterval if Worker is unavailable).
+    let worker = null;
+    let workerUrl = '';
+    let fallbackTimer = null;
+    try {
+      const code = `let t=null;self.onmessage=e=>{if(e.data==='stop'){if(t)clearInterval(t);t=null;}else if(typeof e.data==='number'){if(t)clearInterval(t);t=setInterval(()=>self.postMessage(1),e.data);}};`;
+      workerUrl = URL.createObjectURL(new Blob([code], { type: 'application/javascript' }));
+      worker = new Worker(workerUrl);
+      worker.onmessage = tickUpload;
+      worker.postMessage(EXT_VIDEO_INTERVAL_MS);
+    } catch (_) {
+      fallbackTimer = setInterval(tickUpload, EXT_VIDEO_INTERVAL_MS);
+    }
+
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      if (worker) {
+        try { worker.postMessage('stop'); worker.terminate(); } catch (_) {}
+      }
+      if (workerUrl) URL.revokeObjectURL(workerUrl);
+      if (fallbackTimer) clearInterval(fallbackTimer);
     };
   }, [videoModeOn, extVideoState.active]);
 
