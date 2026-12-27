@@ -30,7 +30,7 @@
                             "size": 1111
                         }
                     ],
-                    "size": 415
+                    "size": 390
                 },
                 {
                     "type": "branch",
@@ -47,7 +47,19 @@
                                         "activeView": "hdmiOutput",
                                         "id": "5"
                                     },
-                                    "size": 1085
+                                    "size": 720
+                                },
+                                {
+                                    "type": "leaf",
+                                    "data": {
+                                        "views": [
+                                            "canAnalyzer",
+                                            "ga-mesh-pane"
+                                        ],
+                                        "activeView": "ga-mesh-pane",
+                                        "id": "7"
+                                    },
+                                    "size": 760
                                 },
                                 {
                                     "type": "leaf",
@@ -58,7 +70,7 @@
                                         "activeView": "ga-control-pane",
                                         "id": "2"
                                     },
-                                    "size": 900
+                                    "size": 530
                                 }
                             ],
                             "size": 772
@@ -87,13 +99,13 @@
                                         "activeView": "uartTerminal_uart0",
                                         "id": "4"
                                     },
-                                    "size": 1061
+                                    "size": 1086
                                 }
                             ],
                             "size": 557
                         }
                     ],
-                    "size": 1985
+                    "size": 2010
                 }
             ],
             "size": 1329
@@ -135,13 +147,29 @@
             },
             "title": "HDMI Output (After - RTL)"
         },
+        "canAnalyzer": {
+            "id": "canAnalyzer",
+            "contentComponent": "canAnalyzer",
+            "params": {
+                "_componentName": "canAnalyzer"
+            },
+            "title": "CAN Bus Analyzer"
+        },
+        "ga-mesh-pane": {
+            "id": "ga-mesh-pane",
+            "contentComponent": "ga-mesh-pane",
+            "params": {
+                "_componentName": "ga-mesh-pane"
+            },
+            "title": "GridAligner Mesh Editor"
+        },
         "ga-control-pane": {
             "id": "ga-control-pane",
             "contentComponent": "ga-control-pane",
             "params": {
                 "_componentName": "ga-control-pane"
             },
-            "title": "GridAligner Studio"
+            "title": "GridAligner Controls"
         },
         "registerTracer": {
             "id": "registerTracer",
@@ -169,7 +197,7 @@
             "title": "Chaos & Fault Injection"
         }
     },
-    "activeGroup": "4",
+    "activeGroup": "3",
     "_fbb_pane_state": {
         "tracer": {
             "selectedGroup": "ALL",
@@ -201,7 +229,8 @@
             }
         },
         "hdmi": {
-            "fps": 20
+            "fps": 20,
+            "touch": false
         }
     }
 }

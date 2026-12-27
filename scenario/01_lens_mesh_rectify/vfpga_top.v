@@ -40,6 +40,8 @@ module vfpga_top (
     reg signed [31:0] reg_off_b;     // -128..+127
     reg signed [31:0] reg_sharpness; // -16 (blur)..0..+48 (sharpen)
     reg        [2:0]  reg_mosaic;    // 0 (1x1)..4 (16x16)
+    reg        [7:0]  reg_guide_x;   // XOR guide center X (0..255, default 128)
+    reg        [7:0]  reg_guide_y;   // XOR guide center Y (0..255, default 128)
 
     // 9x9 mesh control point displacements: {dy_q10[15:0], dx_q10[15:0]}
     reg [31:0] mesh_regs [0:80];
@@ -66,6 +68,7 @@ module vfpga_top (
                 32'h40007028: r_data = reg_off_b;
                 32'h4000702C: r_data = reg_sharpness;
                 32'h40007030: r_data = {29'd0, reg_mosaic};
+                32'h40007034: r_data = {8'd0, reg_guide_y, 8'd0, reg_guide_x};
                 default:      r_data = 32'hdeadbeef;
             endcase
         end
@@ -296,8 +299,17 @@ module vfpga_top (
         add_signed_ch(sharp_px[7:0],   reg_off_b)
     };
 
-    // Stage 8: Optional XOR Crosshair Guide (center x=128 or y=128)
-    wire        is_guide  = reg_flags[1] && ((rd_idx[7:0] == 8'd128) || (rd_idx[15:8] == 8'd128));
+    // Stage 8: Optional Ruler-Ticked XOR Crosshair Guide (movable center guide_x/guide_y)
+    // Ticks every 16px (double the 32px mesh density): 32px major (±6px), 16px minor (±3px)
+    wire [7:0] g_adx      = (rd_idx[7:0]  >= reg_guide_x) ? (rd_idx[7:0]  - reg_guide_x) : (reg_guide_x - rd_idx[7:0]);
+    wire [7:0] g_ady      = (rd_idx[15:8] >= reg_guide_y) ? (rd_idx[15:8] - reg_guide_y) : (reg_guide_y - rd_idx[15:8]);
+    wire       g_h_axis   = (g_ady == 8'd0);
+    wire       g_v_axis   = (g_adx == 8'd0);
+    wire       g_h_tick   = ((g_adx[4:0] == 5'd0) && (g_ady <= 8'd6)) ||
+                            ((g_adx[3:0] == 4'd0) && (g_ady <= 8'd3));
+    wire       g_v_tick   = ((g_ady[4:0] == 5'd0) && (g_adx <= 8'd6)) ||
+                            ((g_ady[3:0] == 4'd0) && (g_adx <= 8'd3));
+    wire       is_guide   = reg_flags[1] && (g_h_axis || g_v_axis || g_h_tick || g_v_tick);
     wire [31:0] stage8_px = is_guide ? {rgb_px[31:24], (rgb_px[23:0] ^ 24'hFFFFFF)} : rgb_px;
 
     // Non-destructive All-Filters Bypass (FLAGS[2]=1 outputs raw source pixel)
@@ -330,6 +342,8 @@ module vfpga_top (
             reg_off_b     <= 32'sd0;
             reg_sharpness <= 32'sd0;
             reg_mosaic    <= 3'd0;
+            reg_guide_x   <= 8'd128;
+            reg_guide_y   <= 8'd128;
             bp_cnt        <= 2'd0;
             emit_active   <= 1'b0;
             wr_idx        <= 16'd0;
@@ -352,6 +366,10 @@ module vfpga_top (
                     32'h40007028: reg_off_b     <= $signed(w_data);
                     32'h4000702C: reg_sharpness <= $signed(w_data);
                     32'h40007030: reg_mosaic    <= clamped_mosaic;
+                    32'h40007034: begin
+                        reg_guide_x <= w_data[7:0];
+                        reg_guide_y <= w_data[23:16];
+                    end
                     default: ;
                 endcase
             end

@@ -40,6 +40,8 @@
 #define CTRL_OFFSET_B  0x28u
 #define CTRL_SHARPNESS 0x2Cu
 #define CTRL_MOSAIC    0x30u
+#define CTRL_GUIDE_XY  0x34u
+#define DEFAULT_GUIDE_XY ((128u << 16) | 128u)
 #define CTRL_MESH_BASE 0x100u
 #define MESH_N         9
 #define MESH_COUNT     (MESH_N * MESH_N) /* 81 points (8x8 cells of 32x32 px) */
@@ -91,6 +93,7 @@ typedef struct {
     int32_t  off_b;
     int32_t  sharpness;
     uint32_t mosaic;
+    uint32_t guide_xy;         /* {guide_y[7:0] << 16 | guide_x[7:0]} */
     uint32_t mesh[MESH_COUNT]; /* {dy_q10[15:0], dx_q10[15:0]} */
 } AlignParams;
 
@@ -281,8 +284,18 @@ static uint32_t expected_rectify_pixel(const volatile uint32_t *src, int x, int 
                       ((uint32_t)add_signed_ch((sharp_px >> 8) & 0xFFu,  p->off_g) << 8)  |
                       ((uint32_t)add_signed_ch(sharp_px & 0xFFu,         p->off_b));
 
-    if ((p->flags & FLAG_XOR_GUIDE) && (x == 128 || y == 128)) {
-        rgb_px = (rgb_px & 0xFF000000u) | ((rgb_px & 0x00FFFFFFu) ^ 0x00FFFFFFu);
+    if (p->flags & FLAG_XOR_GUIDE) {
+        int gx = (int)(p->guide_xy & 0xFFu);
+        int gy = (int)((p->guide_xy >> 16) & 0xFFu);
+        int adx = (x >= gx) ? (x - gx) : (gx - x);
+        int ady = (y >= gy) ? (y - gy) : (gy - y);
+        bool on_h_axis = (ady == 0);
+        bool on_v_axis = (adx == 0);
+        bool on_h_tick = (((adx & 31) == 0) && (ady <= 6)) || (((adx & 15) == 0) && (ady <= 3));
+        bool on_v_tick = (((ady & 31) == 0) && (adx <= 6)) || (((ady & 15) == 0) && (adx <= 3));
+        if (on_h_axis || on_v_axis || on_h_tick || on_v_tick) {
+            rgb_px = (rgb_px & 0xFF000000u) | ((rgb_px & 0x00FFFFFFu) ^ 0x00FFFFFFu);
+        }
     }
     return rgb_px;
 }
@@ -300,6 +313,7 @@ static void read_align_params(volatile uint32_t *ctrl, AlignParams *p) {
     p->off_b     = (int32_t)mmio_read(ctrl, CTRL_OFFSET_B);
     p->sharpness = (int32_t)mmio_read(ctrl, CTRL_SHARPNESS);
     p->mosaic    = mmio_read(ctrl, CTRL_MOSAIC) & 0x7u;
+    p->guide_xy  = mmio_read(ctrl, CTRL_GUIDE_XY);
     for (int i = 0; i < MESH_COUNT; i++) {
         p->mesh[i] = mmio_read(ctrl, CTRL_MESH_BASE + (uint32_t)i * 4u);
     }
@@ -318,6 +332,7 @@ static void write_align_params(volatile uint32_t *ctrl, const AlignParams *p) {
     mmio_write(ctrl, CTRL_OFFSET_B,  (uint32_t)p->off_b);
     mmio_write(ctrl, CTRL_SHARPNESS, (uint32_t)p->sharpness);
     mmio_write(ctrl, CTRL_MOSAIC,    p->mosaic > 4u ? 4u : p->mosaic);
+    mmio_write(ctrl, CTRL_GUIDE_XY,  p->guide_xy);
     for (int i = 0; i < MESH_COUNT; i++) {
         mmio_write(ctrl, CTRL_MESH_BASE + (uint32_t)i * 4u, p->mesh[i]);
     }
@@ -330,14 +345,60 @@ static bool params_equal(const AlignParams *a, const AlignParams *b) {
         a->ks_y_q12 != b->ks_y_q12 || a->rot_deg != b->rot_deg ||
         a->flags != b->flags || a->off_r != b->off_r ||
         a->off_g != b->off_g || a->off_b != b->off_b ||
-        a->sharpness != b->sharpness || a->mosaic != b->mosaic) {
+        a->sharpness != b->sharpness || a->mosaic != b->mosaic ||
+        a->guide_xy != b->guide_xy) {
         return false;
     }
     return memcmp(a->mesh, b->mesh, sizeof(a->mesh)) == 0;
 }
 
-/* Procedural car-navigation / dashcam drive frame (256x256 XRGB32) */
-static void generate_drive_frame(volatile uint32_t *src_buf, uint32_t tick) {
+/* Simulated wide-angle camera barrel distortion coefficient (Q1.16 = -0.12)
+ * Input frames in src_mem have authentic outward-bulging barrel (fisheye) distortion,
+ * so setting RTL K1_Q16 = -7864 (-0.12) rectifies curved lines back to dead straight! */
+#define CAM_BARREL_K1      (-0.12)
+#define CAM_BARREL_K1_Q16  (-7864)
+
+/* Simple dependency-free Newton-Raphson sqrt for double (no -lm needed) */
+static double d_sqrt(double v) {
+    if (v <= 0.0) return 0.0;
+    double x = v > 1.0 ? v : 1.0;
+    for (int i = 0; i < 16; i++) {
+        x = 0.5 * (x + v / x);
+    }
+    return x;
+}
+
+/* Invert radial distortion r_out * (1 + k1 * r_out^2) = r_src via monotone bisection */
+static void barrel_unmap_norm(double sx, double sy, double k1, double *ox, double *oy) {
+    double r2_s = sx * sx + sy * sy;
+    if (r2_s < 1e-12 || k1 == 0.0) {
+        *ox = sx;
+        *oy = sy;
+        return;
+    }
+    double r_s = d_sqrt(r2_s);
+    double hi = (k1 < 0.0) ? d_sqrt(-1.0 / (3.0 * k1)) : (r_s + 0.5);
+    double lo = 0.0;
+    double r_max = hi * (1.0 + k1 * hi * hi);
+    double r;
+    if (k1 < 0.0 && r_s >= r_max) {
+        r = hi;
+    } else {
+        for (int i = 0; i < 24; i++) {
+            double mid = 0.5 * (lo + hi);
+            double f = mid * (1.0 + k1 * mid * mid);
+            if (f < r_s) lo = mid;
+            else         hi = mid;
+        }
+        r = 0.5 * (lo + hi);
+    }
+    double scale = r / r_s;
+    *ox = sx * scale;
+    *oy = sy * scale;
+}
+
+/* Procedural car-navigation / dashcam drive frame (256x256 XRGB32) with wide-angle barrel distortion */
+static uint32_t sample_ideal_drive_pixel(int x, int y, uint32_t tick) {
     const int horizon = 112;
     int phase = (int)(tick % 64u);
     int tri = (phase < 32) ? (phase - 16) : (48 - phase); /* -16..+16 */
@@ -348,96 +409,114 @@ static void generate_drive_frame(volatile uint32_t *src_buf, uint32_t tick) {
     int car_t = (car_y - horizon) * 100 / (IMG_H - 1 - horizon);
     int car_cx = 128 + (curve_h * (100 - car_t) * (100 - car_t)) / 10000 - 12;
 
-    for (int y = 0; y < IMG_H; y++) {
-        if (y < horizon) {
-            uint32_t r = (uint32_t)(18 + (y / 2));
-            uint32_t g = (uint32_t)(38 + y);
-            uint32_t b = (uint32_t)(85 + (y * 5) / 4);
-            if (r > 255u) r = 255u;
-            if (g > 255u) g = 255u;
-            if (b > 255u) b = 255u;
-            for (int x = 0; x < IMG_W; x++) {
-                uint32_t pr = r, pg = g, pb = b;
-                if (y >= 32 && y <= 48 && x >= cloud_x && x <= cloud_x + 44) {
-                    pr = 185u; pg = 210u; pb = 235u;
-                }
-                int mx = (x + (int)tick) % 256;
-                int ridge = horizon - 16 - ((mx < 128) ? (mx / 6) : ((256 - mx) / 6));
-                if (y >= ridge) {
-                    pr = 32u; pg = 58u; pb = 84u;
-                }
-                src_buf[y * IMG_W + x] = (pr << 16) | (pg << 8) | pb;
-            }
+    if (y < horizon) {
+        int yc = y < 0 ? 0 : y;
+        uint32_t r = (uint32_t)(18 + (yc / 2));
+        uint32_t g = (uint32_t)(38 + yc);
+        uint32_t b = (uint32_t)(85 + (yc * 5) / 4);
+        if (r > 255u) r = 255u;
+        if (g > 255u) g = 255u;
+        if (b > 255u) b = 255u;
+        if (yc >= 32 && yc <= 48 && x >= cloud_x && x <= cloud_x + 44) {
+            r = 185u; g = 210u; b = 235u;
+        }
+        int mx = ((x + (int)tick) % 256 + 256) % 256;
+        int ridge = horizon - 16 - ((mx < 128) ? (mx / 6) : ((256 - mx) / 6));
+        if (yc >= ridge) {
+            r = 32u; g = 58u; b = 84u;
+        }
+        return (r << 16) | (g << 8) | b;
+    }
+
+    int depth = y - horizon;
+    if (depth > IMG_H - 1 - horizon) depth = IMG_H - 1 - horizon;
+    int t = (depth * 100) / (IMG_H - 1 - horizon);
+    int inv_t = 100 - t;
+    int road_cx = 128 + (curve_h * inv_t * inv_t) / 10000;
+    int half_w = 16 + (depth * 108) / 143;
+    int road_l = road_cx - half_w;
+    int road_r = road_cx + half_w;
+
+    int persp_z = (6400 / (depth + 16)) + (int)(tick * 16u);
+    bool dash_on = ((persp_z >> 5) & 1) == 0;
+    bool bollard_on = ((persp_z >> 6) & 1) == 0;
+    bool grass_stripe = ((persp_z >> 5) & 1) == 0;
+
+    uint32_t r, g, b;
+    if (x >= road_l && x <= road_r) {
+        uint32_t shade = (uint32_t)(42 + (depth / 8));
+        r = shade; g = shade + 4u; b = shade + 10u;
+        if (x <= road_l + 5 || x >= road_r - 5) {
+            r = 210u; g = 235u; b = 245u;
+        } else if (dash_on && x >= road_cx - 2 && x <= road_cx + 2) {
+            r = 245u; g = 205u; b = 45u;
+        }
+    } else {
+        if (grass_stripe) {
+            r = 24u; g = 92u; b = 62u;
         } else {
-            int depth = y - horizon;                       /* 0..143 */
-            int t = (depth * 100) / (IMG_H - 1 - horizon); /* 0..100 */
-            int inv_t = 100 - t;
-            int road_cx = 128 + (curve_h * inv_t * inv_t) / 10000;
-            int half_w = 16 + (depth * 108) / 143;         /* 16..124 */
-            int road_l = road_cx - half_w;
-            int road_r = road_cx + half_w;
+            r = 18u; g = 74u; b = 50u;
+        }
+        if (bollard_on && depth > 8 &&
+            ((x >= road_l - 12 && x <= road_l - 9) ||
+             (x >= road_r + 9 && x <= road_r + 12))) {
+            r = 235u; g = 245u; b = 255u;
+        }
+    }
 
-            int persp_z = (6400 / (depth + 16)) + (int)(tick * 16u);
-            bool dash_on = ((persp_z >> 5) & 1) == 0;
-            bool bollard_on = ((persp_z >> 6) & 1) == 0;
-            bool grass_stripe = ((persp_z >> 5) & 1) == 0;
+    if (y >= car_y - 16 && y <= car_y && x >= car_cx - 16 && x <= car_cx + 16) {
+        if (y <= car_y - 9) {
+            r = 70u; g = 140u; b = 210u;
+        } else {
+            r = 170u; g = 185u; b = 205u;
+        }
+        if (y >= car_y - 6 && y <= car_y - 2 &&
+            ((x >= car_cx - 14 && x <= car_cx - 9) ||
+             (x >= car_cx + 9 && x <= car_cx + 14))) {
+            r = 255u; g = 45u; b = 40u;
+        }
+    }
+    return (r << 16) | (g << 8) | b;
+}
 
-            for (int x = 0; x < IMG_W; x++) {
-                uint32_t r, g, b;
-                if (x >= road_l && x <= road_r) {
-                    uint32_t shade = (uint32_t)(42 + (depth / 8));
-                    r = shade; g = shade + 4u; b = shade + 10u;
-
-                    if (x <= road_l + 5 || x >= road_r - 5) {
-                        r = 210u; g = 235u; b = 245u;
-                    } else if (dash_on && x >= road_cx - 2 && x <= road_cx + 2) {
-                        r = 245u; g = 205u; b = 45u;
-                    }
-                } else {
-                    if (grass_stripe) {
-                        r = 24u; g = 92u; b = 62u;
-                    } else {
-                        r = 18u; g = 74u; b = 50u;
-                    }
-                    if (bollard_on && depth > 8 &&
-                        ((x >= road_l - 12 && x <= road_l - 9) ||
-                         (x >= road_r + 9 && x <= road_r + 12))) {
-                        r = 235u; g = 245u; b = 255u;
-                    }
-                }
-
-                if (y >= car_y - 16 && y <= car_y && x >= car_cx - 16 && x <= car_cx + 16) {
-                    if (y <= car_y - 9) {
-                        r = 70u; g = 140u; b = 210u;
-                    } else {
-                        r = 170u; g = 185u; b = 205u;
-                    }
-                    if (y >= car_y - 6 && y <= car_y - 2 &&
-                        ((x >= car_cx - 14 && x <= car_cx - 9) ||
-                         (x >= car_cx + 9 && x <= car_cx + 14))) {
-                        r = 255u; g = 45u; b = 40u;
-                    }
-                }
-                src_buf[y * IMG_W + x] = (r << 16) | (g << 8) | b;
-            }
+static void generate_drive_frame(volatile uint32_t *src_buf, uint32_t tick) {
+    for (int y = 0; y < IMG_H; y++) {
+        double sy = (double)(y - 128) / 128.0;
+        for (int x = 0; x < IMG_W; x++) {
+            double sx = (double)(x - 128) / 128.0;
+            double ox, oy;
+            barrel_unmap_norm(sx, sy, CAM_BARREL_K1, &ox, &oy);
+            int ix = (int)(ox * 128.0 + 128.5);
+            int iy = (int)(oy * 128.0 + 128.5);
+            src_buf[y * IMG_W + x] = sample_ideal_drive_pixel(ix, iy, tick);
         }
     }
 }
 
-/* 256x256 calibration checkerboard aligned exactly to 8x8 cells (32x32 px each) */
+/* 256x256 calibration checkerboard pre-distorted with wide-angle barrel distortion (k1=+0.16)
+ * so Bypass ON shows the curved camera image and RTL k1=+0.16 rectifies it back to straight! */
 static void generate_checker_grid_image(volatile uint32_t *src_buf) {
     for (int y = 0; y < IMG_H; y++) {
+        double sy = (double)(y - 128) / 128.0;
         for (int x = 0; x < IMG_W; x++) {
-            bool checker = (((x >> 5) + (y >> 5)) & 1) != 0;
+            double sx = (double)(x - 128) / 128.0;
+            double ox, oy;
+            barrel_unmap_norm(sx, sy, CAM_BARREL_K1, &ox, &oy);
+            int ix = (int)(ox * 128.0 + 128.5);
+            int iy = (int)(oy * 128.0 + 128.5);
+
+            bool checker = ((((ix >> 5) + (iy >> 5)) & 1) != 0);
             uint32_t r = checker ? 205u : 38u;
             uint32_t g = checker ? 215u : 52u;
             uint32_t b = checker ? 225u : 72u;
-            /* Colored calibration frame border */
-            if (x < 4 || x >= IMG_W - 4 || y < 4 || y >= IMG_H - 4) {
-                r = 35u; g = 175u; b = 235u;
+            /* Colored calibration frame inset inside ideal space so curves stay fully visible */
+            if (ix >= 24 && ix <= 231 && iy >= 24 && iy <= 231) {
+                if (ix < 29 || ix > 226 || iy < 29 || iy > 226) {
+                    r = 35u; g = 175u; b = 235u;
+                }
             }
             /* Center bullseye ring */
-            int dx = x - 128, dy = y - 128;
+            int dx = ix - 128, dy = iy - 128;
             int d2 = dx * dx + dy * dy;
             if (d2 >= 1800 && d2 <= 2600) {
                 r = 240u; g = 140u; b = 50u;
@@ -696,26 +775,32 @@ int main(int argc, char **argv) {
 
     AlignParams t1 = { 0 };
     t1.flags = FLAG_BILINEAR | FLAG_MESH_EN;
+    t1.guide_xy = DEFAULT_GUIDE_XY;
 
     AlignParams t2 = { 0 };
     t2.k1_q16 = 16384; t2.k2_q16 = -4096; t2.k3_q16 = 1024;
     t2.flags = FLAG_BILINEAR | FLAG_MESH_EN;
+    t2.guide_xy = DEFAULT_GUIDE_XY;
 
     AlignParams t3 = { 0 };
     t3.k1_q16 = 13107; t3.ks_x_q12 = 614; t3.ks_y_q12 = -410; t3.rot_deg = 18;
     t3.flags = FLAG_BILINEAR | FLAG_MESH_EN;
+    t3.guide_xy = DEFAULT_GUIDE_XY;
 
     AlignParams t5 = { 0 };
-    t5.k1_q16 = 13107;
+    t5.k1_q16 = CAM_BARREL_K1_Q16; /* Matches simulated wide-angle camera barrel distortion -> dead straight! */
     t5.flags = FLAG_BILINEAR | FLAG_XOR_GUIDE | FLAG_MESH_EN;
+    t5.guide_xy = DEFAULT_GUIDE_XY;
 
     AlignParams t6 = { 0 };
     t6.k1_q16 = 13107; t6.off_r = 32; t6.off_g = -16; t6.off_b = 12; t6.sharpness = 32; t6.mosaic = 1u;
     t6.flags = FLAG_BILINEAR | FLAG_XOR_GUIDE | FLAG_MESH_EN;
+    t6.guide_xy = DEFAULT_GUIDE_XY;
 
     /* Test 7: 9x9 Local Mesh Warp (smooth radial + localized corner bulge) */
     AlignParams t7 = { 0 };
     t7.flags = FLAG_BILINEAR | FLAG_XOR_GUIDE | FLAG_MESH_EN;
+    t7.guide_xy = DEFAULT_GUIDE_XY;
     for (int gy = 0; gy < MESH_N; gy++) {
         for (int gx = 0; gx < MESH_N; gx++) {
             int cx = gx - 4, cy = gy - 4;
@@ -736,6 +821,10 @@ int main(int argc, char **argv) {
     t8.mosaic = 2u;
     t8.flags |= FLAG_BYPASS;
 
+    /* Test 9: Off-center Ruler-Ticked XOR Guide (guide_x=96, guide_y=160) */
+    AlignParams t9 = t5;
+    t9.guide_xy = (160u << 16) | 96u;
+
     printf("============================================================\n");
     printf("  GridAligner-FBB: 01_lens_mesh_rectify (256x256 + 9x9 Mesh)\n");
     printf("  k1/k2/k3 -> KS -> Rot -> Mesh9x9 -> Mosaic -> Bilerp -> Sharp -> RGB\n");
@@ -752,10 +841,11 @@ int main(int argc, char **argv) {
         ok &= test_case("[Test 6] RGB Offset + Sharpness (+32) + Mosaic (2x2)...", dma, ctrl, src, dst, &t6);
         ok &= test_case("[Test 7] 9x9 Local Mesh Warp (FLAGS[3]=1, 81 ctrl pts)...", dma, ctrl, src, dst, &t7);
         ok &= test_case("[Test 8] All-Filters Bypass / Original Preview (FLAGS[2]=1)...", dma, ctrl, src, dst, &t8);
+        ok &= test_case("[Test 9] Movable Ruler-Ticked XOR Guide (96, 160)...", dma, ctrl, src, dst, &t9);
         printf("\nSummary: %s\n", ok ? "ALL TESTS PASSED" : "ONE OR MORE TESTS FAILED");
         exit_code = ok ? 0 : 1;
     } else {
-        (void)test_case("[Startup] Lens-First (k1=+0.20) + 9x9 Mesh + Bilinear + XOR...", dma, ctrl, src, dst, &t5);
+        (void)test_case("[Startup] Barrel-Camera Rectify (k1=-0.12) + Bilinear + XOR...", dma, ctrl, src, dst, &t5);
         AlignParams last_p;
         read_align_params(ctrl, &last_p);
         uint32_t prev_gpio = mmio_read(gpio, 0x00u);

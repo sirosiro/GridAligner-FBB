@@ -12,8 +12,13 @@
   ],
   "panes": [
     {
+      "id": "ga-mesh-pane",
+      "title": "GridAligner Mesh Editor",
+      "entry": "panes/ga-mesh-pane/index.js"
+    },
+    {
       "id": "ga-control-pane",
-      "title": "GridAligner Studio",
+      "title": "GridAligner Controls",
       "entry": "panes/ga-control-pane/index.js"
     }
   ]

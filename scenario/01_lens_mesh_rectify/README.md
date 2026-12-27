@@ -19,12 +19,16 @@
 # バッチ実行（既定で FBB_ROOT=/workspaces/FPGA-BoardlessBench を参照、環境変数で上書き可）
 ./run.sh
 
-# Web ダッシュボード（GridAligner Studio DPPA ペイン + HDMI After 検証）
+# Web ダッシュボード（GridAligner Mesh Editor + GridAligner Controls + HDMI After 検証）
 # ※ fbb plugin link 使用時は ./plugins/gridaligner-fbb/、fbb plugin install 使用時は ./plugins/GridAligner-FBB/
 cd /workspaces/FPGA-BoardlessBench
 fbb lab ./plugins/gridaligner-fbb/scenario/01_lens_mesh_rectify
 ```
-- **GridAligner Studio** ペインでは、校正 `<canvas>` 上での `9×9` 制御点ドラッグ、`Auto-Detect Grid`、`Load Image`、`Bypass`（全フィルター一時 OFF）、`Mesh: ON/OFF`、`k1/k2/k3`、`Keystone X/Y`、`Rotation`、`RGB Offset R/G/B`、`Sharpness`、`Mosaic`、`Bilinear`、`XOR Guide` を操作できます。
+- **疑似広角カメラ入力（樽型歪み `k1 = -0.12`）**:
+  - `src_mem` に書き込む静止画（チェッカーボード）および `GPIO B6` 疑似ドライブ動画には、あらかじめ **外側へ膨らむ樽型（Barrel）歪み** を掛けています。
+  - そのため、`Original (Bypass)` で **歪んだ元カメラ映像** が表示され、RTL 側で `k1 = -0.12`（`K1_Q16 = -7864`、起動時既定値）または `Auto-Detect`（`9×9` メッシュ単独補正）を適用すると **真っ直ぐな格子・道路映像へ復元**されます。
+- **GridAligner Mesh Editor (`ga-mesh-pane`)**: ペインサイズに自動追従する HiDPI `<canvas>` 上で `9×9` 制御点をドラッグ微調整でき、ドッキング解除すれば大画面全体で編集できます。右上に他ペイン統一のズームスライダー（`50%〜400%` / `Fit`）を備え、`Mesh: OFF` では線・制御点を完全非表示にします。
+- **GridAligner Controls (`ga-control-pane`)**: `k1/k2/k3`・`Keystone X/Y`・`Rotation`・`RGB Offset R/G/B`・`Sharpness`・`Mosaic`・`Bilinear`・`XOR Guide`・`Filters: ON / Original (Bypass)`・`Reset All` のスライダー／トグル専用ペインです。
 - **HDMI Output (After - RTL)** ペインは RTL 出力後の `256×256` 画像のみを表示します（元画像を見たい場合は `Bypass` を ON に切り替えます）。
 - **GPIO / Pin Array** の `B0`〜`B5` で Test 1〜6、`B7` で Test 7（`9×9` メッシュデモ）を再実行でき、`B6` で `256×256` 疑似ドライブ動画モードへ切り替わります（設定中の全フィルター・メッシュ値を維持）。
 

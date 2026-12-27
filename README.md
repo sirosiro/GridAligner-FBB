@@ -41,13 +41,11 @@ fbb lab ./plugins/gridaligner-fbb/scenario/01_lens_mesh_rectify
 ---
 
 ## 同梱シナリオ
-- [`scenario/01_lens_mesh_rectify`](scenario/01_lens_mesh_rectify/README.md): **`256×256`** PG021 AXI DMA Simple-Mode + Verilator 固定小数点 RTL（`k1/k2/k3` レンズ補正先行・キーストーン・回転・**`9×9` 局所メッシュ変位補間**・モザイク・双線形補間・シャープネス／ぼかし・RGB オフセット・XOR ガイド・**非破壊 Bypass**）+ `GridAligner Studio` DPPA ペイン + **After 専用 HDMI Output（`256×256`）**。
+- [`scenario/01_lens_mesh_rectify`](scenario/01_lens_mesh_rectify/README.md): **`256×256`** PG021 AXI DMA Simple-Mode + Verilator 固定小数点 RTL（`k1/k2/k3` レンズ補正先行・キーストーン・回転・**`9×9` 局所メッシュ変位補間**・モザイク・双線形補間・シャープネス／ぼかし・RGB オフセット・XOR ガイド・**非破壊 Bypass**）+ `GridAligner Mesh Editor` / `GridAligner Controls` の 2 ペイン構成 + **After 専用 HDMI Output（`256×256`）**。
 
-## 同梱 DPPA ペイン（`ga-control-pane` / `GridAligner Studio`）
-- **校正 `<canvas>` & `9×9` メッシュ編集**: 81 点の制御点をマウスドラッグして局所ワープを RTL へリアルタイム反映（`M00`〜`M88`、`0x100`〜`0x240`）。ローカル画像の読み込み（`Load Image`）にも対応。
-- **`Auto-Detect Grid`**: 校正画像のチェッカーボード交点（`7×7` 内部交点）を検出し、重心補正付きで `9×9` メッシュを一括更新。
-- **`Bypass`（非破壊の全フィルター一時 OFF）**: スライダー値や `9×9` メッシュを保持したまま `FLAGS[2]` で生入力画像へ即切替（元画像との比較用）。
-- **フィルター制御**: `k1` / `k2` / `k3`（`0.0001` 刻み）、`Keystone X/Y`、`Rotation`、`RGB Offset R/G/B`、`Sharpness / Blur`、`Mosaic`、`Mesh: ON/OFF`、`Bilinear`、`XOR Guide`、`Reset Mesh`、`Reset All`。
+## 同梱 DPPA ペイン（独立ドッキング解除対応）
+- **`ga-mesh-pane`** (`GridAligner Mesh Editor`): `ResizeObserver` でペイン全体に自動追従する HiDPI 校正 `<canvas>` 上での `9×9` メッシュドラッグ編集（`M00`〜`M88`）、`Auto-Detect`（`7×7` 内部交点検出・外周線形外挿）、`Mesh: ON/OFF`（OFF 時は線・制御点を完全非表示）、`Reset Mesh`、`Load Image`、非破壊 `Bypass`、**右上ズームスライダー（`50%〜400%` / `Fit`）**。ドッキング解除して大画面で操作できます。
+- **`ga-control-pane`** (`GridAligner Controls`): `k1` / `k2` / `k3`（`0.0001` 刻み）、`Keystone X/Y`、`Rotation`、`RGB Offset R/G/B`、`Sharpness / Blur`、`Mosaic`、`Bilinear`、`XOR Guide`、`Filters: ON` / `Original (Bypass)`、`Reset All`。
 
 ## GPIO 操作（`GPIO / Pin Array`）
 - **`B0`〜`B5`（OFF → ON）**: Test 1〜6 を個別に再実行します。

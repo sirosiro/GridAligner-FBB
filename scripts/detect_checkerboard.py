@@ -107,15 +107,23 @@ def detect_mesh_9x9(w: int, h: int, gray: list[float], win: int = 10, r: int = 4
                 }
                 detected += 1
 
-    # Extrapolate border ring smoothly from nearest inner neighbors
+    # Linearly extrapolate border ring from nearest two inner neighbors
+    def extrap(a: dict, b: dict, gx: int, gy: int) -> dict:
+        dx_q10 = max(-MAX_DISP_Q10, min(MAX_DISP_Q10, 2 * a["dx_q10"] - b["dx_q10"]))
+        dy_q10 = max(-MAX_DISP_Q10, min(MAX_DISP_Q10, 2 * a["dy_q10"] - b["dy_q10"]))
+        packed = ((dy_q10 & 0xFFFF) << 16) | (dx_q10 & 0xFFFF)
+        return {"gx": gx, "gy": gy, "dx_q10": dx_q10, "dy_q10": dy_q10, "packed": packed}
+
     for gx in range(1, MESH_N - 1):
-        for src_gy, dst_gy in ((1, 0), (MESH_N - 2, MESH_N - 1)):
-            s = mesh[src_gy * MESH_N + gx]
-            mesh[dst_gy * MESH_N + gx] = {**s, "gx": gx, "gy": dst_gy}
+        mesh[0 * MESH_N + gx] = extrap(mesh[1 * MESH_N + gx], mesh[2 * MESH_N + gx], gx, 0)
+        mesh[(MESH_N - 1) * MESH_N + gx] = extrap(
+            mesh[(MESH_N - 2) * MESH_N + gx], mesh[(MESH_N - 3) * MESH_N + gx], gx, MESH_N - 1
+        )
     for gy in range(MESH_N):
-        for src_gx, dst_gx in ((1, 0), (MESH_N - 2, MESH_N - 1)):
-            s = mesh[gy * MESH_N + src_gx]
-            mesh[gy * MESH_N + dst_gx] = {**s, "gx": dst_gx, "gy": gy}
+        mesh[gy * MESH_N + 0] = extrap(mesh[gy * MESH_N + 1], mesh[gy * MESH_N + 2], 0, gy)
+        mesh[gy * MESH_N + (MESH_N - 1)] = extrap(
+            mesh[gy * MESH_N + (MESH_N - 2)], mesh[gy * MESH_N + (MESH_N - 3)], MESH_N - 1, gy
+        )
 
     return mesh, detected
 
