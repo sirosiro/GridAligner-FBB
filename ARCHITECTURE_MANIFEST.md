@@ -77,7 +77,10 @@ flowchart LR
     DST -.->|"After 画像"| HDMI
 ```
 
-- **全段の実行先**: `k1/k2/k3` レンズ補正・キーストーン・回転・`9×9` メッシュ変位補間・モザイク・双線形補間・シャープネス／ぼかし・RGB オフセット・XOR クロスヘアガイド・非破壊バイパス Mux のすべてが **Verilator 上の Verilog RTL** で実行される（`main.c` は入力フレーム生成と一致検証のみを担当し、動画モード `GPIO B6 = ON` では一致検証ループも省略する）。
+- **全段の実行先**: `k1/k2/k3` レンズ補正・キーストーン・回転・`9×9` メッシュ変位補間・モザイク・双線形補間・シャープネス／ぼかし・RGB オフセット・XOR クロスヘアガイド・非破壊バイパス Mux のすべてが **Verilator 上の Verilog RTL** で実行される（`main.c` は事前歪み済みの組み込みカメラ素材のロードと一致検証のみを担当し、実行時の歪み生成処理は持たない。動画モード `GPIO B6 = ON` では一致検証ループも省略する）。
+- **組み込み事前歪み素材 (`scenario/01_lens_mesh_rectify/assets/`)**:
+  - `builtin_checker.bmp`（`256×256` 24bit BMP、193 KiB）: バレル歪み（`k1 = -0.12`）が画素に焼き込まれた校正用静止画。
+  - `builtin_drive.rle`（`GAR1` 形式・可逆 PackBits RGB24・860 KiB・64 フレーム）: フレーム `0..15` が静止画と同一の歪み済みチェッカーボード、フレーム `16..63` が同一歪み（`k1 = -0.12`）の車載動画。`scripts/bake_builtin_assets.py`（標準ライブラリのみ）でオフライン生成する。
 - **HDMI / DPPA ペイン分離（独立ドッキング解除対応）**:
   - **GridAligner Mesh Editor (`ga-mesh-pane`)**: `src_mem` を唯一の正本（Single Source of Truth）とし、F-BB 汎用の `GET /api/shm/read` から生 XRGB32 バイト列を取得して描画する（内蔵画像の二重生成コードやモジュール側キャッシュは保持しない）。静止画モード（`GPIO B6 = OFF`）では `SRC_SEQ`（`0x38`）変化でリロード・ポップアウト・`Built-in` 復帰・外部画像読込（`POST /api/shm/write`）を自動同期し、動画モード（`GPIO B6 = ON`）中は直前の校正フレームをそのまま固定表示して `HDMI Output` のみ動画を更新する（`Live`/`Freeze` ボタン不要）。`ResizeObserver` 追従のフルペイン HiDPI `<canvas>` 上で `9×9` メッシュ制御点のマウスドラッグ微調整、`Auto-Detect`、`Mesh: ON/OFF`、非破壊 `Bypass` トグル、右上ズームスライダー（`50%〜400%` / `Fit`）を提供する。
   - **GridAligner Controls (`ga-control-pane`)**: `k1/k2/k3`・`Keystone`・`Rotation`・`RGB`・`Sharpness`・`Mosaic`・`Bilinear`・`XOR Guide`・非破壊 `Bypass`・`Reset All` のスライダー／トグル群を独立ペインで提供する。

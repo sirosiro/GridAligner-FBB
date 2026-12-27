@@ -354,177 +354,153 @@ static bool params_equal(const AlignParams *a, const AlignParams *b) {
     return memcmp(a->mesh, b->mesh, sizeof(a->mesh)) == 0;
 }
 
-/* Simulated wide-angle camera barrel distortion coefficient (Q1.16 = -0.12)
- * Input frames in src_mem have authentic outward-bulging barrel (fisheye) distortion,
- * so setting RTL K1_Q16 = -7864 (-0.12) rectifies curved lines back to dead straight! */
-#define CAM_BARREL_K1      (-0.12)
-#define CAM_BARREL_K1_Q16  (-7864)
+/* Pre-distorted built-in camera assets (256x256, identical barrel distortion k1=-0.12 baked offline) */
+#define BUILTIN_STILL_PATH   "assets/builtin_checker.bmp"
+#define BUILTIN_VIDEO_PATH   "assets/builtin_drive.rle"
+#define DEFAULT_RECTIFY_K1_Q16 (-7864) /* -0.12 in Q1.16 matching built-in assets */
 
-/* Simple dependency-free Newton-Raphson sqrt for double (no -lm needed) */
-static double d_sqrt(double v) {
-    if (v <= 0.0) return 0.0;
-    double x = v > 1.0 ? v : 1.0;
-    for (int i = 0; i < 16; i++) {
-        x = 0.5 * (x + v / x);
-    }
-    return x;
+static uint16_t read_le16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
 }
 
-/* Invert radial distortion r_out * (1 + k1 * r_out^2) = r_src via monotone bisection */
-static void barrel_unmap_norm(double sx, double sy, double k1, double *ox, double *oy) {
-    double r2_s = sx * sx + sy * sy;
-    if (r2_s < 1e-12 || k1 == 0.0) {
-        *ox = sx;
-        *oy = sy;
-        return;
-    }
-    double r_s = d_sqrt(r2_s);
-    double hi = (k1 < 0.0) ? d_sqrt(-1.0 / (3.0 * k1)) : (r_s + 0.5);
-    double lo = 0.0;
-    double r_max = hi * (1.0 + k1 * hi * hi);
-    double r;
-    if (k1 < 0.0 && r_s >= r_max) {
-        r = hi;
-    } else {
-        for (int i = 0; i < 24; i++) {
-            double mid = 0.5 * (lo + hi);
-            double f = mid * (1.0 + k1 * mid * mid);
-            if (f < r_s) lo = mid;
-            else         hi = mid;
-        }
-        r = 0.5 * (lo + hi);
-    }
-    double scale = r / r_s;
-    *ox = sx * scale;
-    *oy = sy * scale;
+static uint32_t read_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-/* Procedural car-navigation / dashcam drive frame (256x256 XRGB32) with wide-angle barrel distortion */
-static uint32_t sample_ideal_drive_pixel(int x, int y, uint32_t tick) {
-    const int horizon = 112;
-    int phase = (int)(tick % 64u);
-    int tri = (phase < 32) ? (phase - 16) : (48 - phase); /* -16..+16 */
-    int curve_h = tri * 2;                               /* -32..+32 */
+typedef struct {
+    uint8_t  *data;
+    size_t    size;
+    uint32_t  frame_count;
+} Gar1Clip;
 
-    int cloud_x = (int)((tick * 4u) % 320u) - 32;
-    int car_y = horizon + 40 + ((phase < 32) ? phase : (64 - phase));
-    int car_t = (car_y - horizon) * 100 / (IMG_H - 1 - horizon);
-    int car_cx = 128 + (curve_h * (100 - car_t) * (100 - car_t)) / 10000 - 12;
+static Gar1Clip g_builtin_clip = { NULL, 0u, 0u };
 
-    if (y < horizon) {
-        int yc = y < 0 ? 0 : y;
-        uint32_t r = (uint32_t)(18 + (yc / 2));
-        uint32_t g = (uint32_t)(38 + yc);
-        uint32_t b = (uint32_t)(85 + (yc * 5) / 4);
-        if (r > 255u) r = 255u;
-        if (g > 255u) g = 255u;
-        if (b > 255u) b = 255u;
-        if (yc >= 32 && yc <= 48 && x >= cloud_x && x <= cloud_x + 44) {
-            r = 185u; g = 210u; b = 235u;
-        }
-        int mx = ((x + (int)tick) % 256 + 256) % 256;
-        int ridge = horizon - 16 - ((mx < 128) ? (mx / 6) : ((256 - mx) / 6));
-        if (yc >= ridge) {
-            r = 32u; g = 58u; b = 84u;
-        }
-        return (r << 16) | (g << 8) | b;
+static bool load_bmp24_to_src(const char *path, volatile uint32_t *src_buf) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        fprintf(stderr, "Failed to open built-in still asset: %s\n", path);
+        return false;
     }
-
-    int depth = y - horizon;
-    if (depth > IMG_H - 1 - horizon) depth = IMG_H - 1 - horizon;
-    int t = (depth * 100) / (IMG_H - 1 - horizon);
-    int inv_t = 100 - t;
-    int road_cx = 128 + (curve_h * inv_t * inv_t) / 10000;
-    int half_w = 16 + (depth * 108) / 143;
-    int road_l = road_cx - half_w;
-    int road_r = road_cx + half_w;
-
-    int persp_z = (6400 / (depth + 16)) + (int)(tick * 16u);
-    bool dash_on = ((persp_z >> 5) & 1) == 0;
-    bool bollard_on = ((persp_z >> 6) & 1) == 0;
-    bool grass_stripe = ((persp_z >> 5) & 1) == 0;
-
-    uint32_t r, g, b;
-    if (x >= road_l && x <= road_r) {
-        uint32_t shade = (uint32_t)(42 + (depth / 8));
-        r = shade; g = shade + 4u; b = shade + 10u;
-        if (x <= road_l + 5 || x >= road_r - 5) {
-            r = 210u; g = 235u; b = 245u;
-        } else if (dash_on && x >= road_cx - 2 && x <= road_cx + 2) {
-            r = 245u; g = 205u; b = 45u;
-        }
-    } else {
-        if (grass_stripe) {
-            r = 24u; g = 92u; b = 62u;
-        } else {
-            r = 18u; g = 74u; b = 50u;
-        }
-        if (bollard_on && depth > 8 &&
-            ((x >= road_l - 12 && x <= road_l - 9) ||
-             (x >= road_r + 9 && x <= road_r + 12))) {
-            r = 235u; g = 245u; b = 255u;
-        }
+    uint8_t hdr[54];
+    if (fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr) || hdr[0] != 'B' || hdr[1] != 'M') {
+        fprintf(stderr, "Invalid BMP header: %s\n", path);
+        fclose(fp);
+        return false;
     }
-
-    if (y >= car_y - 16 && y <= car_y && x >= car_cx - 16 && x <= car_cx + 16) {
-        if (y <= car_y - 9) {
-            r = 70u; g = 140u; b = 210u;
-        } else {
-            r = 170u; g = 185u; b = 205u;
-        }
-        if (y >= car_y - 6 && y <= car_y - 2 &&
-            ((x >= car_cx - 14 && x <= car_cx - 9) ||
-             (x >= car_cx + 9 && x <= car_cx + 14))) {
-            r = 255u; g = 45u; b = 40u;
-        }
+    uint32_t pix_off = read_le32(&hdr[10]);
+    int32_t  w       = (int32_t)read_le32(&hdr[18]);
+    int32_t  h_raw   = (int32_t)read_le32(&hdr[22]);
+    uint16_t bpp     = read_le16(&hdr[28]);
+    uint32_t comp    = read_le32(&hdr[30]);
+    bool top_down    = (h_raw < 0);
+    int32_t h        = top_down ? -h_raw : h_raw;
+    if (w != IMG_W || h != IMG_H || bpp != 24u || comp != 0u) {
+        fprintf(stderr, "Unsupported BMP format (%dx%d %u-bit comp=%u): %s\n", w, h, bpp, comp, path);
+        fclose(fp);
+        return false;
     }
-    return (r << 16) | (g << 8) | b;
-}
-
-static void generate_drive_frame(volatile uint32_t *src_buf, uint32_t tick) {
-    for (int y = 0; y < IMG_H; y++) {
-        double sy = (double)(y - 128) / 128.0;
+    if (fseek(fp, (long)pix_off, SEEK_SET) != 0) {
+        fclose(fp);
+        return false;
+    }
+    uint8_t row[IMG_W * 3];
+    for (int i = 0; i < IMG_H; i++) {
+        int y = top_down ? i : (IMG_H - 1 - i);
+        if (fread(row, 1, sizeof(row), fp) != sizeof(row)) {
+            fclose(fp);
+            return false;
+        }
         for (int x = 0; x < IMG_W; x++) {
-            double sx = (double)(x - 128) / 128.0;
-            double ox, oy;
-            barrel_unmap_norm(sx, sy, CAM_BARREL_K1, &ox, &oy);
-            int ix = (int)(ox * 128.0 + 128.5);
-            int iy = (int)(oy * 128.0 + 128.5);
-            src_buf[y * IMG_W + x] = sample_ideal_drive_pixel(ix, iy, tick);
-        }
-    }
-}
-
-/* 256x256 calibration checkerboard pre-distorted with wide-angle barrel distortion (k1=+0.16)
- * so Bypass ON shows the curved camera image and RTL k1=+0.16 rectifies it back to straight! */
-static void generate_checker_grid_image(volatile uint32_t *src_buf) {
-    for (int y = 0; y < IMG_H; y++) {
-        double sy = (double)(y - 128) / 128.0;
-        for (int x = 0; x < IMG_W; x++) {
-            double sx = (double)(x - 128) / 128.0;
-            double ox, oy;
-            barrel_unmap_norm(sx, sy, CAM_BARREL_K1, &ox, &oy);
-            int ix = (int)(ox * 128.0 + 128.5);
-            int iy = (int)(oy * 128.0 + 128.5);
-
-            bool checker = ((((ix >> 5) + (iy >> 5)) & 1) != 0);
-            uint32_t r = checker ? 205u : 38u;
-            uint32_t g = checker ? 215u : 52u;
-            uint32_t b = checker ? 225u : 72u;
-            /* Colored calibration frame inset inside ideal space so curves stay fully visible */
-            if (ix >= 24 && ix <= 231 && iy >= 24 && iy <= 231) {
-                if (ix < 29 || ix > 226 || iy < 29 || iy > 226) {
-                    r = 35u; g = 175u; b = 235u;
-                }
-            }
-            /* Center bullseye ring */
-            int dx = ix - 128, dy = iy - 128;
-            int d2 = dx * dx + dy * dy;
-            if (d2 >= 1800 && d2 <= 2600) {
-                r = 240u; g = 140u; b = 50u;
-            }
+            uint32_t b = row[x * 3 + 0];
+            uint32_t g = row[x * 3 + 1];
+            uint32_t r = row[x * 3 + 2];
             src_buf[y * IMG_W + x] = (r << 16) | (g << 8) | b;
         }
+    }
+    fclose(fp);
+    return true;
+}
+
+static bool load_gar1_clip(const char *path, Gar1Clip *clip) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        fprintf(stderr, "Failed to open built-in video asset: %s\n", path);
+        return false;
+    }
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return false; }
+    long fsz = ftell(fp);
+    if (fsz < 16 || fsz > 16 * 1024 * 1024) {
+        fprintf(stderr, "Invalid GAR1 asset size (%ld): %s\n", fsz, path);
+        fclose(fp);
+        return false;
+    }
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return false; }
+    uint8_t *buf = (uint8_t *)malloc((size_t)fsz);
+    if (!buf) { fclose(fp); return false; }
+    if (fread(buf, 1, (size_t)fsz, fp) != (size_t)fsz) {
+        free(buf);
+        fclose(fp);
+        return false;
+    }
+    fclose(fp);
+
+    if (memcmp(buf, "GAR1", 4) != 0) {
+        fprintf(stderr, "Invalid GAR1 magic: %s\n", path);
+        free(buf);
+        return false;
+    }
+    uint16_t w   = read_le16(&buf[4]);
+    uint16_t h   = read_le16(&buf[6]);
+    uint32_t cnt = read_le32(&buf[8]);
+    if (w != IMG_W || h != IMG_H || cnt == 0u || (size_t)fsz < 16u + (size_t)cnt * 8u) {
+        fprintf(stderr, "Invalid GAR1 header (%ux%u, frames=%u): %s\n", w, h, cnt, path);
+        free(buf);
+        return false;
+    }
+    clip->data = buf;
+    clip->size = (size_t)fsz;
+    clip->frame_count = cnt;
+    return true;
+}
+
+static bool decode_gar1_frame(const Gar1Clip *clip, uint32_t frame_idx, volatile uint32_t *src_buf) {
+    if (!clip || !clip->data || clip->frame_count == 0u) return false;
+    uint32_t idx = frame_idx % clip->frame_count;
+    size_t entry = 16u + (size_t)idx * 8u;
+    uint32_t off = read_le32(&clip->data[entry]);
+    uint32_t len = read_le32(&clip->data[entry + 4u]);
+    if ((size_t)off > clip->size || (size_t)len > clip->size - (size_t)off) return false;
+
+    const uint8_t *p   = clip->data + off;
+    const uint8_t *end = p + len;
+    uint32_t pi = 0u;
+    while (p < end && pi < IMG_PIXELS) {
+        uint8_t tok = *p++;
+        if (tok < 0x80u) {
+            uint32_t run = (uint32_t)tok + 1u;
+            if ((size_t)(end - p) < 3u || pi + run > IMG_PIXELS) return false;
+            uint32_t px = ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[0];
+            p += 3;
+            for (uint32_t k = 0; k < run; k++) src_buf[pi++] = px;
+        } else {
+            uint32_t lit = (uint32_t)(tok - 0x7Fu);
+            if ((size_t)(end - p) < (size_t)lit * 3u || pi + lit > IMG_PIXELS) return false;
+            for (uint32_t k = 0; k < lit; k++) {
+                src_buf[pi++] = ((uint32_t)p[2] << 16) | ((uint32_t)p[1] << 8) | (uint32_t)p[0];
+                p += 3;
+            }
+        }
+    }
+    return (pi == IMG_PIXELS);
+}
+
+static void free_gar1_clip(Gar1Clip *clip) {
+    if (clip && clip->data) {
+        free(clip->data);
+        clip->data = NULL;
+        clip->size = 0u;
+        clip->frame_count = 0u;
     }
 }
 
@@ -636,12 +612,12 @@ static bool run_rectify_frame_ex(volatile uint32_t *dma, volatile uint32_t *ctrl
         /* External image mode: preserve src_mem uploaded via /api/shm/write */
         g_src_kind = SRC_KIND_EXT;
     } else if (is_video) {
-        generate_drive_frame(src, video_tick);
+        if (!decode_gar1_frame(&g_builtin_clip, video_tick, src)) return false;
         g_src_kind = SRC_KIND_VIDEO;
         (void)bump_src_seq(ctrl);
     } else if (g_src_kind != SRC_KIND_BUILTIN) {
-        /* Generate built-in calibration checkerboard once until source mode changes */
-        generate_checker_grid_image(src);
+        /* Load pre-distorted built-in calibration BMP once until source mode changes */
+        if (!load_bmp24_to_src(BUILTIN_STILL_PATH, src)) return false;
         g_src_kind = SRC_KIND_BUILTIN;
         (void)bump_src_seq(ctrl);
     }
@@ -796,6 +772,11 @@ int main(int argc, char **argv) {
     }
 
     int uio_fd = open("/dev/uio0", O_RDWR);
+    if (!load_gar1_clip(BUILTIN_VIDEO_PATH, &g_builtin_clip)) {
+        if (uio_fd >= 0) close(uio_fd);
+        close(mem_fd);
+        return 1;
+    }
     mmio_write(gpio, 0x04u, 0xFFFFFFFFu); /* All GPIO pins as inputs */
 
     AlignParams t1 = { 0 };
@@ -813,7 +794,7 @@ int main(int argc, char **argv) {
     t3.guide_xy = DEFAULT_GUIDE_XY;
 
     AlignParams t5 = { 0 };
-    t5.k1_q16 = CAM_BARREL_K1_Q16; /* Matches simulated wide-angle camera barrel distortion -> dead straight! */
+    t5.k1_q16 = DEFAULT_RECTIFY_K1_Q16; /* Matches baked barrel distortion in built-in assets */
     t5.flags = FLAG_BILINEAR | FLAG_XOR_GUIDE | FLAG_MESH_EN;
     t5.guide_xy = DEFAULT_GUIDE_XY;
 
@@ -949,6 +930,7 @@ int main(int argc, char **argv) {
     }
 
     if (uio_fd >= 0) close(uio_fd);
+    free_gar1_clip(&g_builtin_clip);
     munmap((void *)src, SRC_MEM_SIZE);
     munmap((void *)gpio, GPIO_SIZE);
     munmap((void *)dma, DMA_SIZE);
