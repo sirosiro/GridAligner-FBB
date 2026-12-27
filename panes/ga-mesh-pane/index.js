@@ -9,7 +9,20 @@ const CELL_PX = 32; // 256 / 8 cells
 const NORM_PER_PX = 8; // Q1.10 normalized units per pixel at 256x256
 const MAX_DISP_Q10 = 1024;
 const BUILTIN_FRAME_COUNT = 64; // builtin_drive.rle: 0..15 checkerboard, 16..63 drive
-const EXT_VIDEO_INTERVAL_MS = 100; // ~10 fps playback upload into src_mem
+const EXT_VIDEO_INTERVAL_MS = 50; // target up to ~20 fps playback upload into src_mem
+
+const uploadCanvasBuf = { canvas: null, ctx: null, bytes: null };
+function getUploadScratch() {
+  if (!uploadCanvasBuf.canvas) {
+    const c = document.createElement('canvas');
+    c.width = IMG_W;
+    c.height = IMG_H;
+    uploadCanvasBuf.canvas = c;
+    uploadCanvasBuf.ctx = c.getContext('2d', { willReadFrequently: true });
+    uploadCanvasBuf.bytes = new Uint8Array(IMG_BYTES);
+  }
+  return uploadCanvasBuf;
+}
 
 const FLAG_BYPASS = 4;
 const FLAG_MESH_EN = 8;
@@ -27,10 +40,10 @@ function drawMediaFitLetterbox(ctx, el, srcW, srcH) {
   ctx.drawImage(el, 0, 0, srcW, srcH, dx, dy, dstW, dstH);
 }
 
-function canvasToXrgb32Base64(canvas) {
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+function canvasToXrgb32Base64(canvas, reuseCtx, reuseBytes) {
+  const ctx = reuseCtx || canvas.getContext('2d', { willReadFrequently: true });
   const rgba = ctx.getImageData(0, 0, IMG_W, IMG_H).data;
-  const bytes = new Uint8Array(IMG_BYTES);
+  const bytes = reuseBytes || new Uint8Array(IMG_BYTES);
   for (let i = 0; i < IMG_W * IMG_H; i++) {
     // Little-endian XRGB32: [B, G, R, 0x00]
     bytes[i * 4] = rgba[i * 4 + 2];
@@ -191,6 +204,7 @@ export default function GridAlignerMeshPane() {
   const [mesh, setMesh] = useState(makeIdentityMesh);
   const [frameIdx, setFrameIdx] = useState(0);
   const [extVideoState, setExtVideoState] = useState({ active: false, duration: 0, time: 0, name: '' });
+  const hdmiAudioEnabled = Boolean(dashboard?.hdmiAudioEnabled);
   const [zoom, setZoom] = useState(100); // % relative to current pane Fit size (50..400)
   const [fitSize, setFitSize] = useState(280);
   const [hoverIdx, setHoverIdx] = useState(-1);
@@ -213,6 +227,8 @@ export default function GridAlignerMeshPane() {
   const pendingSeekRef = useRef(null); // { time, label }
   const extVideoActiveRef = useRef(false);
   extVideoActiveRef.current = extVideoState.active;
+  const audioOnRef = useRef(false);
+  audioOnRef.current = hdmiAudioEnabled;
   const videoModeOnRef = useRef(videoModeOn);
   videoModeOnRef.current = videoModeOn;
   const fetchingRef = useRef(false);
@@ -614,11 +630,9 @@ export default function GridAlignerMeshPane() {
   }, []);
 
   const uploadElementToSrcMem = async (el, srcW, srcH, syncMeshLabel) => {
-    const tmp = document.createElement('canvas');
-    tmp.width = IMG_W;
-    tmp.height = IMG_H;
-    drawMediaFitLetterbox(tmp.getContext('2d'), el, srcW, srcH);
-    const b64 = canvasToXrgb32Base64(tmp);
+    const { canvas: tmp, ctx, bytes } = getUploadScratch();
+    drawMediaFitLetterbox(ctx, el, srcW, srcH);
+    const b64 = canvasToXrgb32Base64(tmp, ctx, bytes);
     const resp = await fetch('/api/shm/write', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -628,11 +642,15 @@ export default function GridAlignerMeshPane() {
       const err = await resp.json().catch(() => ({}));
       throw new Error(err.error || `HTTP ${resp.status}`);
     }
-    const nextFlags = flagsRef.current | FLAG_EXT_SRC;
     const nextSeq = (srcSeqRef.current + 1) >>> 0;
     srcSeqRef.current = nextSeq;
-    setFlags(nextFlags);
-    writeRegs({ FLAGS: nextFlags, SRC_SEQ: nextSeq });
+    if ((flagsRef.current & FLAG_EXT_SRC) === 0) {
+      const nextFlags = flagsRef.current | FLAG_EXT_SRC;
+      setFlags(nextFlags);
+      writeRegs({ FLAGS: nextFlags, SRC_SEQ: nextSeq });
+    } else {
+      writeReg('SRC_SEQ', nextSeq);
+    }
     if (syncMeshLabel) {
       await fetchSrcMem(nextSeq, syncMeshLabel(nextSeq));
     }
@@ -708,7 +726,7 @@ export default function GridAlignerMeshPane() {
     }
     let cancelled = false;
     v.loop = true;
-    v.muted = true;
+    v.muted = !audioOnRef.current;
     v.play().catch(() => {});
     const timer = setInterval(async () => {
       if (cancelled || !mountedRef.current || !videoModeOnRef.current) return;
@@ -726,6 +744,11 @@ export default function GridAlignerMeshPane() {
       clearInterval(timer);
     };
   }, [videoModeOn, extVideoState.active]);
+
+  useEffect(() => {
+    const v = extVideoElRef.current;
+    if (v) v.muted = !hdmiAudioEnabled;
+  }, [hdmiAudioEnabled, extVideoState.active]);
 
   const handleLoadImage = (e) => {
     const file = e.target.files && e.target.files[0];

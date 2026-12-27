@@ -42,8 +42,8 @@
                                     "type": "leaf",
                                     "data": {
                                         "views": [
-                                            "hdmiOutput",
-                                            "transactionLogger"
+                                            "transactionLogger",
+                                            "hdmiOutput"
                                         ],
                                         "activeView": "hdmiOutput",
                                         "id": "5"
@@ -140,14 +140,6 @@
             },
             "title": "Registers"
         },
-        "hdmiOutput": {
-            "id": "hdmiOutput",
-            "contentComponent": "hdmiOutput",
-            "params": {
-                "_componentName": "hdmiOutput"
-            },
-            "title": "HDMI Output (After - RTL)"
-        },
         "transactionLogger": {
             "id": "transactionLogger",
             "contentComponent": "transactionLogger",
@@ -155,6 +147,14 @@
                 "_componentName": "transactionLogger"
             },
             "title": "Transaction Logger"
+        },
+        "hdmiOutput": {
+            "id": "hdmiOutput",
+            "contentComponent": "hdmiOutput",
+            "params": {
+                "_componentName": "hdmiOutput"
+            },
+            "title": "HDMI Output (After - RTL)"
         },
         "canAnalyzer": {
             "id": "canAnalyzer",
@@ -206,7 +206,7 @@
             "title": "Chaos & Fault Injection"
         }
     },
-    "activeGroup": "5",
+    "activeGroup": "2",
     "_fbb_pane_state": {
         "tracer": {
             "selectedGroup": "ALL",

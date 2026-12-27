@@ -865,7 +865,7 @@ int main(int argc, char **argv) {
             bool params_changed = !params_equal(&cur_p, &last_p);
             if (params_changed || ext_updated || frame_changed) {
                 last_p = cur_p;
-                usleep(5000);
+                if (!video_on) usleep(5000);
                 uint32_t mm = 0;
                 if (video_on && !ext_src) {
                     if (run_rectify_frame_ex(dma, ctrl, src, dst, true, video_tick++, false, &mm)) {
@@ -909,7 +909,7 @@ int main(int argc, char **argv) {
             } else if (!ext_src) {
                 last_src_seq = cur_src_seq;
             }
-            usleep(50000);
+            usleep(video_on ? 8000 : 50000);
         }
     }
 
