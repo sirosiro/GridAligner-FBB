@@ -30,7 +30,7 @@
                             "size": 1111
                         }
                     ],
-                    "size": 390
+                    "size": 407.4062505187467
                 },
                 {
                     "type": "branch",
@@ -42,25 +42,25 @@
                                     "type": "leaf",
                                     "data": {
                                         "views": [
-                                            "transactionLogger",
+                                            "canAnalyzer",
                                             "hdmiOutput"
                                         ],
                                         "activeView": "hdmiOutput",
                                         "id": "5"
                                     },
-                                    "size": 720
+                                    "size": 714
                                 },
                                 {
                                     "type": "leaf",
                                     "data": {
                                         "views": [
-                                            "canAnalyzer",
-                                            "ga-mesh-pane"
+                                            "ga-mesh-pane",
+                                            "transactionLogger"
                                         ],
                                         "activeView": "ga-mesh-pane",
                                         "id": "7"
                                     },
-                                    "size": 760
+                                    "size": 753
                                 },
                                 {
                                     "type": "leaf",
@@ -71,7 +71,7 @@
                                         "activeView": "ga-control-pane",
                                         "id": "2"
                                     },
-                                    "size": 530
+                                    "size": 525.5937494812533
                                 }
                             ],
                             "size": 772
@@ -89,7 +89,7 @@
                                         "activeView": "uartTerminal_uart0",
                                         "id": "1"
                                     },
-                                    "size": 1489
+                                    "size": 1476
                                 },
                                 {
                                     "type": "leaf",
@@ -100,13 +100,13 @@
                                         "activeView": "chaosEngine",
                                         "id": "4"
                                     },
-                                    "size": 521
+                                    "size": 516.5937494812533
                                 }
                             ],
                             "size": 557
                         }
                     ],
-                    "size": 2010
+                    "size": 1992.5937494812533
                 }
             ],
             "size": 1329
@@ -140,13 +140,13 @@
             },
             "title": "Registers"
         },
-        "transactionLogger": {
-            "id": "transactionLogger",
-            "contentComponent": "transactionLogger",
+        "canAnalyzer": {
+            "id": "canAnalyzer",
+            "contentComponent": "canAnalyzer",
             "params": {
-                "_componentName": "transactionLogger"
+                "_componentName": "canAnalyzer"
             },
-            "title": "Transaction Logger"
+            "title": "CAN Bus Analyzer"
         },
         "hdmiOutput": {
             "id": "hdmiOutput",
@@ -156,14 +156,6 @@
             },
             "title": "HDMI Output (After - RTL)"
         },
-        "canAnalyzer": {
-            "id": "canAnalyzer",
-            "contentComponent": "canAnalyzer",
-            "params": {
-                "_componentName": "canAnalyzer"
-            },
-            "title": "CAN Bus Analyzer"
-        },
         "ga-mesh-pane": {
             "id": "ga-mesh-pane",
             "contentComponent": "ga-mesh-pane",
@@ -171,6 +163,14 @@
                 "_componentName": "ga-mesh-pane"
             },
             "title": "GridAligner Mesh Editor"
+        },
+        "transactionLogger": {
+            "id": "transactionLogger",
+            "contentComponent": "transactionLogger",
+            "params": {
+                "_componentName": "transactionLogger"
+            },
+            "title": "Transaction Logger"
         },
         "ga-control-pane": {
             "id": "ga-control-pane",
@@ -206,7 +206,7 @@
             "title": "Chaos & Fault Injection"
         }
     },
-    "activeGroup": "2",
+    "activeGroup": "7",
     "_fbb_pane_state": {
         "tracer": {
             "selectedGroup": "ALL",
@@ -222,7 +222,7 @@
         "chaos": {
             "enabled": false,
             "mode": "off",
-            "seed": "3292293563074786",
+            "seed": "6170338183071659",
             "rate": 0.2,
             "stall_min": 8,
             "stall_max": 32,
@@ -239,7 +239,8 @@
         },
         "hdmi": {
             "fps": 20,
-            "touch": false
+            "touch": true,
+            "audio": true
         }
     }
 }
