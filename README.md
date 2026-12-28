@@ -48,7 +48,7 @@ fbb lab ./plugins/gridaligner-fbb/scenario/01_lens_mesh_rectify
 
 ## 同梱 DPPA ペイン（独立ドッキング解除・最大化対応）
 - **`ga-mesh-pane`** (`GridAligner Mesh Editor`): `src_mem` を唯一の正本（Single Source of Truth）とし、F-BB 汎用の `GET /api/shm/read` から生 XRGB32 バイト列を取得して描画する HiDPI 校正 `<canvas>` ペイン。
-  - `9×9` メッシュドラッグ編集（`M00`〜`M88`）、`Auto-Detect`（`7×7` 内部交点検出・外周線形外挿）、`Mesh: ON/OFF`（OFF 時は線・制御点を完全非表示）、`Reset Mesh`、非破壊 `Bypass`、右上ズームスライダー（`50%〜400%` / `Fit`）。
+  - `9×9` メッシュドラッグ編集（`M00`〜`M88`）、`Mesh: ON/OFF`（`OFF` 時は生 `src_mem`・線/制御点を非表示、`ON` 時は `k1/k2/k3 -> Keystone -> Rotation` 適用後の Stage 1〜3 画像へ切替）、高度化 `Auto-Detect`（Stage 1〜3 画像上の残差検出・ワープ有効マスクによる黒帯除外・ヘッセ行列サドル点検出＋近接対角符号ゲート・異常値除去・補完・平滑化・安全外周継続）、`Reset Mesh`、非破壊 `Bypass`、右上ズームスライダー（`50%〜400%` / `Fit`）。
   - **`Load Media`（静止画・動画対応）**: `image/*` および外部動画（`.mp4` / `.webm` / `.mov` 等）を読み込み、`16:9` 等の非正方形メディアは縦横比を維持して全画角を収める **`Fit`（レターボックス）** で `256×256` 化。`Built-in` ボタンで事前歪み済みの組み込み動画 `builtin_drive.rle` へ復帰。
   - **下端全幅フレーム／時間選択スライダー**: 動画ソース表示時（組み込み `builtin_drive.rle` または外部動画）のみ表示し、静止画時は非表示。`GPIO B6 = OFF` では `Mesh Editor` と `HDMI Output` の両方に同一フレームを表示。
   - **外部動画再生（`GPIO B6 = ON`）**: 作業バッファ再利用・インライン `Web Worker`（50 ms 周期）で約 `20 fps` 転送し、`HDMI Output` のみ動画再生・`Mesh Editor` は直前の校正フレームを固定表示（スライダーは無効化）。音声は F-BB 標準 `HDMI Output` の汎用 `Audio: OFF / ON` トグルに連動。
