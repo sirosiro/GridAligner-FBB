@@ -27,14 +27,17 @@ F-BB 本体を改変することなく、`fbb plugin link` と DPPA 動的ペイ
 #    - fbb plugin install -> ./plugins/GridAligner-FBB/    (リポジトリ名を使用)
 bin/fbb plugin link /workspaces/GridAligner-FBB
 
-# 2. バッチ回帰テスト（Test 1〜8 全 65,536 画素ビット完全一致検証）
+# 2. バッチ回帰テスト（Test 1〜9 全 65,536 画素ビット完全一致検証）
 /workspaces/GridAligner-FBB/scenario/01_lens_mesh_rectify/run.sh
 
-# 3. PS 側チェッカーボード自動検出ヘルパー（セルフテスト / BMP 検出）
+# 3. 組み込み事前歪み素材の再生成（任意・標準ライブラリのみ）
+python3 /workspaces/GridAligner-FBB/scripts/bake_builtin_assets.py
+
+# 4. PS 側チェッカーボード自動検出ヘルパー（セルフテスト / BMP 検出）
 python3 /workspaces/GridAligner-FBB/scripts/detect_checkerboard.py --self-test
 python3 /workspaces/GridAligner-FBB/scripts/detect_checkerboard.py --bmp /tmp/hdmi_output.bmp --out /tmp/mesh.json
 
-# 4. Web ダッシュボード付き対話ラボ起動
+# 5. Web ダッシュボード付き対話ラボ起動
 fbb lab ./plugins/gridaligner-fbb/scenario/01_lens_mesh_rectify
 ```
 
@@ -43,13 +46,22 @@ fbb lab ./plugins/gridaligner-fbb/scenario/01_lens_mesh_rectify
 ## 同梱シナリオ
 - [`scenario/01_lens_mesh_rectify`](scenario/01_lens_mesh_rectify/README.md): **`256×256`** PG021 AXI DMA Simple-Mode + Verilator 固定小数点 RTL（`k1/k2/k3` レンズ補正先行・キーストーン・回転・**`9×9` 局所メッシュ変位補間**・モザイク・双線形補間・シャープネス／ぼかし・RGB オフセット・XOR ガイド・**非破壊 Bypass**）+ `GridAligner Mesh Editor` / `GridAligner Controls` の 2 ペイン構成 + **After 専用 HDMI Output（`256×256`）**。
 
-## 同梱 DPPA ペイン（独立ドッキング解除対応）
-- **`ga-mesh-pane`** (`GridAligner Mesh Editor`): `ResizeObserver` でペイン全体に自動追従する HiDPI 校正 `<canvas>` 上での `9×9` メッシュドラッグ編集（`M00`〜`M88`）、`Auto-Detect`（`7×7` 内部交点検出・外周線形外挿）、`Mesh: ON/OFF`（OFF 時は線・制御点を完全非表示）、`Reset Mesh`、`Load Image`、非破壊 `Bypass`、**右上ズームスライダー（`50%〜400%` / `Fit`）**。ドッキング解除して大画面で操作できます。
-- **`ga-control-pane`** (`GridAligner Controls`): `k1` / `k2` / `k3`（`0.0001` 刻み）、`Keystone X/Y`、`Rotation`、`RGB Offset R/G/B`、`Sharpness / Blur`、`Mosaic`、`Bilinear`、`XOR Guide`、`Filters: ON` / `Original (Bypass)`、`Reset All`。
+## 同梱 DPPA ペイン（独立ドッキング解除・最大化対応）
+- **`ga-mesh-pane`** (`GridAligner Mesh Editor`): `src_mem` を唯一の正本（Single Source of Truth）とし、F-BB 汎用の `GET /api/shm/read` から生 XRGB32 バイト列を取得して描画する HiDPI 校正 `<canvas>` ペイン。
+  - `9×9` メッシュドラッグ編集（`M00`〜`M88`）、`Auto-Detect`（`7×7` 内部交点検出・外周線形外挿）、`Mesh: ON/OFF`（OFF 時は線・制御点を完全非表示）、`Reset Mesh`、非破壊 `Bypass`、右上ズームスライダー（`50%〜400%` / `Fit`）。
+  - **`Load Media`（静止画・動画対応）**: `image/*` および外部動画（`.mp4` / `.webm` / `.mov` 等）を読み込み、`16:9` 等の非正方形メディアは縦横比を維持して全画角を収める **`Fit`（レターボックス）** で `256×256` 化。`Built-in` ボタンで事前歪み済みの組み込み動画 `builtin_drive.rle` へ復帰。
+  - **下端全幅フレーム／時間選択スライダー**: 動画ソース表示時（組み込み `builtin_drive.rle` または外部動画）のみ表示し、静止画時は非表示。`GPIO B6 = OFF` では `Mesh Editor` と `HDMI Output` の両方に同一フレームを表示。
+  - **外部動画再生（`GPIO B6 = ON`）**: 作業バッファ再利用・インライン `Web Worker`（50 ms 周期）で約 `20 fps` 転送し、`HDMI Output` のみ動画再生・`Mesh Editor` は直前の校正フレームを固定表示（スライダーは無効化）。音声は F-BB 標準 `HDMI Output` の汎用 `Audio: OFF / ON` トグルに連動。
+- **`ga-control-pane`** (`GridAligner Controls`): `k1` / `k2` / `k3`（`0.0001` 刻み）、`Keystone X/Y`、`Rotation`、`RGB Offset R/G/B`、`Sharpness / Blur`、`Mosaic`、`Bilinear`、`XOR Guide`（`GUIDE_XY @ 0x34` による目盛り付き中心移動・`HDMI Output` の `Touch: ON` 連動・中心リセット付き）、`Filters: ON` / `Original (Bypass)`、`Reset All`（読み込んだ外部画像 `FLAG_EXT_SRC` を保持）。
+
+## 組み込み事前歪み素材
+- `scenario/01_lens_mesh_rectify/assets/builtin_checker.bmp`: バレル歪み（`k1 = -0.12`）が焼き込まれた `256×256` 24bit BMP。
+- `scenario/01_lens_mesh_rectify/assets/builtin_drive.rle`: `GAR1` 形式・64 フレーム（`0..15` は静止画と同一の歪み済みチェッカーボード、`16..63` は同一歪みの車載動画）。`scripts/bake_builtin_assets.py` でオフライン生成。
+- `scenario/01_lens_mesh_rectify/assets/Automotive_backup_camera_recordi…_8d3d834a.mp4`: 広角バックカメラ動作確認用のサンプル MP4（冒頭チェッカーボード→駐車場走行）。
 
 ## GPIO 操作（`GPIO / Pin Array`）
 - **`B0`〜`B5`（OFF → ON）**: Test 1〜6 を個別に再実行します。
-- **`B6`（動画モード切替）**: 現在の `align_ctrl0` パラメータ（メッシュ含む）を保持したまま、`256×256` 疑似ドライブ動画を Verilator RTL 経由で **HDMI Output** へ表示します（描画速度優先のため動画中は C 側の画素一致検証ループを省略）。
+- **`B6`（動画モード切替）**: 現在の `align_ctrl0` パラメータ（メッシュ含む）を保持したまま、`builtin_drive.rle` または `Load Media` で読み込んだ外部動画を Verilator RTL 経由で **HDMI Output** へ表示します（描画速度優先のため動画中は C 側の画素一致検証ループを省略し、`Mesh Editor` は直前の校正フレームを固定表示）。
 - **`B7`（OFF → ON）**: Test 7（`9×9` 局所メッシュ変位デモ）を実行します。
 
 ## ドキュメント
