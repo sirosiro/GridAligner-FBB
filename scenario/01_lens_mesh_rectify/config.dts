@@ -39,17 +39,23 @@
         label = "/dev/uio4";
     };
 
-    /* Source Image Buffer (256x256 XRGB32 = 256 KiB) */
-    src_mem: memory@40010000 {
-        compatible = "generic-uio";
+    /* Source Image Buffer via Linux u-dma-buf (256x256 XRGB32 = 256 KiB) */
+    src_mem: udmabuf@40010000 {
+        compatible = "ikwzm,u-dma-buf";
+        device-name = "udmabuf0";
         reg = <0x40010000 0x40000>;
-        label = "/dev/uio2";
+        size = <0x40000>;
+        sync-mode = <1>;
+        label = "/dev/udmabuf0";
     };
 
-    /* Destination Image Buffer (256x256 XRGB32 = 256 KiB) */
-    dst_mem: memory@40050000 {
-        compatible = "generic-uio";
+    /* Destination Image Buffer via Linux u-dma-buf (256x256 XRGB32 = 256 KiB) */
+    dst_mem: udmabuf@40050000 {
+        compatible = "ikwzm,u-dma-buf";
+        device-name = "udmabuf1";
         reg = <0x40050000 0x40000>;
-        label = "/dev/uio3";
+        size = <0x40000>;
+        sync-mode = <1>;
+        label = "/dev/udmabuf1";
     };
 };

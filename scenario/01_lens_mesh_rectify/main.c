@@ -74,6 +74,16 @@
 #define DMASR_ERR_MASK  (DMASR_INT_ERR | DMASR_DEC_ERR)
 #define DMASR_IRQ_MASK  0x7000u
 
+/* Linux u-dma-buf DMA directions */
+#define DMA_BIDIRECTIONAL 0u
+#define DMA_TO_DEVICE     1u
+#define DMA_FROM_DEVICE   2u
+#define UDMABUF_SRC_DEV   "udmabuf0"
+#define UDMABUF_DST_DEV   "udmabuf1"
+
+static uint32_t g_src_phys = SRC_MEM_BASE;
+static uint32_t g_dst_phys = DST_MEM_BASE;
+
 #define IMG_W      256
 #define IMG_H      256
 #define IMG_PIXELS (IMG_W * IMG_H)
@@ -512,6 +522,61 @@ static int write_hdmi_bmp(const volatile uint32_t *dst_buf) {
     return rename(HDMI_BMP_TMP, HDMI_BMP_PATH);
 }
 
+static int read_sysfs_u64(const char *path, uint64_t *out) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    char buf[64];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    buf[n] = '\0';
+    char *endp = NULL;
+    unsigned long long v = strtoull(buf, &endp, 0);
+    if (endp == buf) return -1;
+    *out = (uint64_t)v;
+    return 0;
+}
+
+static int write_sysfs_u64(const char *path, uint64_t val) {
+    int fd = open(path, O_WRONLY);
+    if (fd < 0) return -1;
+    char buf[64];
+    int len = snprintf(buf, sizeof(buf), "%llu", (unsigned long long)val);
+    ssize_t n = write(fd, buf, (size_t)len);
+    close(fd);
+    return (n == len) ? 0 : -1;
+}
+
+static int udmabuf_sync(const char *dev, uint64_t offset, uint64_t size, uint64_t direction, bool for_cpu) {
+    char p[256];
+    snprintf(p, sizeof(p), "/sys/class/u-dma-buf/%s/sync_offset", dev);
+    if (write_sysfs_u64(p, offset) != 0) return -1;
+    snprintf(p, sizeof(p), "/sys/class/u-dma-buf/%s/sync_size", dev);
+    if (write_sysfs_u64(p, size) != 0) return -1;
+    snprintf(p, sizeof(p), "/sys/class/u-dma-buf/%s/sync_direction", dev);
+    if (write_sysfs_u64(p, direction) != 0) return -1;
+    snprintf(p, sizeof(p), "/sys/class/u-dma-buf/%s/%s", dev, for_cpu ? "sync_for_cpu" : "sync_for_device");
+    return write_sysfs_u64(p, 1);
+}
+
+static volatile uint32_t *map_udmabuf_region(const char *dev_name, uint32_t expected_size, uint32_t *out_phys) {
+    char p[256];
+    uint64_t phys = 0, sz = 0;
+    snprintf(p, sizeof(p), "/sys/class/u-dma-buf/%s/phys_addr", dev_name);
+    if (read_sysfs_u64(p, &phys) != 0) return NULL;
+    snprintf(p, sizeof(p), "/sys/class/u-dma-buf/%s/size", dev_name);
+    if (read_sysfs_u64(p, &sz) != 0 || sz < expected_size) return NULL;
+
+    snprintf(p, sizeof(p), "/dev/%s", dev_name);
+    int fd = open(p, O_RDWR);
+    if (fd < 0) return NULL;
+    void *ptr = mmap(NULL, (size_t)sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    close(fd);
+    if (ptr == MAP_FAILED) return NULL;
+    if (out_phys) *out_phys = (uint32_t)phys;
+    return (volatile uint32_t *)ptr;
+}
+
 static int axi_dma_soft_reset(volatile uint32_t *dma) {
     mmio_write(dma, MM2S_DMACR, DMACR_RESET);
     for (int i = 0; i < 200; i++) {
@@ -586,13 +651,15 @@ static bool run_rectify_frame_ex(volatile uint32_t *dma, volatile uint32_t *ctrl
         }
     }
     memset((void *)dst, 0, IMG_BYTES);
+    __sync_synchronize();
+    if (udmabuf_sync(UDMABUF_SRC_DEV, 0, IMG_BYTES, DMA_TO_DEVICE, false) != 0) return false;
 
     mmio_write(dma, S2MM_DMACR, DMACR_RS | DMACR_IOC_IRQEN);
-    mmio_write(dma, S2MM_DA, DST_MEM_BASE);
+    mmio_write(dma, S2MM_DA, g_dst_phys);
     mmio_write(dma, S2MM_LENGTH, IMG_BYTES);
 
     mmio_write(dma, MM2S_DMACR, DMACR_RS | DMACR_IOC_IRQEN);
-    mmio_write(dma, MM2S_SA, SRC_MEM_BASE);
+    mmio_write(dma, MM2S_SA, g_src_phys);
     mmio_write(dma, MM2S_LENGTH, IMG_BYTES);
 
     uint32_t mm2s_sr = 0, s2mm_sr = 0;
@@ -603,6 +670,9 @@ static bool run_rectify_frame_ex(volatile uint32_t *dma, volatile uint32_t *ctrl
     mmio_write(dma, MM2S_DMASR, DMASR_IOC_IRQ);
     mmio_write(dma, S2MM_DMASR, DMASR_IOC_IRQ);
     if ((mm2s_sr | s2mm_sr) & DMASR_ERR_MASK) return false;
+
+    if (udmabuf_sync(UDMABUF_DST_DEV, 0, IMG_BYTES, DMA_FROM_DEVICE, true) != 0) return false;
+    __sync_synchronize();
 
     if (verify_pixels) {
         uint32_t mismatches = 0;
@@ -651,11 +721,12 @@ static bool test_irq_and_errors(volatile uint32_t *dma, volatile uint32_t *dst, 
         uint32_t unmask = 1u;
         (void)write(uio_fd, &unmask, sizeof(unmask));
     }
+    if (udmabuf_sync(UDMABUF_SRC_DEV, 0, IMG_BYTES, DMA_TO_DEVICE, false) != 0) return false;
     mmio_write(dma, S2MM_DMACR, DMACR_RS | DMACR_IOC_IRQEN);
-    mmio_write(dma, S2MM_DA, DST_MEM_BASE);
+    mmio_write(dma, S2MM_DA, g_dst_phys);
     mmio_write(dma, S2MM_LENGTH, IMG_BYTES);
     mmio_write(dma, MM2S_DMACR, DMACR_RS | DMACR_IOC_IRQEN);
-    mmio_write(dma, MM2S_SA, SRC_MEM_BASE);
+    mmio_write(dma, MM2S_SA, g_src_phys);
     mmio_write(dma, MM2S_LENGTH, IMG_BYTES);
 
     uint32_t irq_cnt = 0;
@@ -670,6 +741,7 @@ static bool test_irq_and_errors(volatile uint32_t *dma, volatile uint32_t *dst, 
     if (poll_channel_done(dma, S2MM_DMASR, DMASR_IOC_IRQ, &sr) != 0) return false;
     mmio_write(dma, MM2S_DMASR, DMASR_IOC_IRQ);
     mmio_write(dma, S2MM_DMASR, DMASR_IOC_IRQ);
+    (void)udmabuf_sync(UDMABUF_DST_DEV, 0, IMG_BYTES, DMA_FROM_DEVICE, true);
     usleep(5000);
     if ((mmio_read(dma, S2MM_DMASR) & DMASR_IRQ_MASK) != 0) {
         printf("  [FAIL] W1C clear failed\n");
@@ -724,13 +796,13 @@ int main(int argc, char **argv) {
     int mem_fd = open("/dev/mem", O_RDWR | O_SYNC);
     if (mem_fd < 0) { perror("open(/dev/mem)"); return 1; }
 
-    volatile uint32_t *src  = (volatile uint32_t *)map_region(mem_fd, SRC_MEM_BASE, SRC_MEM_SIZE);
+    volatile uint32_t *src  = map_udmabuf_region(UDMABUF_SRC_DEV, IMG_BYTES, &g_src_phys);
+    volatile uint32_t *dst  = map_udmabuf_region(UDMABUF_DST_DEV, IMG_BYTES, &g_dst_phys);
     volatile uint32_t *gpio = (volatile uint32_t *)map_region(mem_fd, GPIO_BASE, GPIO_SIZE);
     volatile uint32_t *dma  = (volatile uint32_t *)map_region(mem_fd, DMA_BASE, DMA_SIZE);
     volatile uint32_t *ctrl = (volatile uint32_t *)map_region(mem_fd, CTRL_BASE, CTRL_SIZE);
-    volatile uint32_t *dst  = (volatile uint32_t *)map_region(mem_fd, DST_MEM_BASE, DST_MEM_SIZE);
     if (!src || !gpio || !dma || !ctrl || !dst) {
-        fprintf(stderr, "Failed to mmap virtual FPGA regions\n");
+        fprintf(stderr, "Failed to mmap virtual FPGA / u-dma-buf regions\n");
         close(mem_fd);
         return 1;
     }

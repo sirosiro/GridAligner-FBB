@@ -25,6 +25,7 @@
 cd /workspaces/FPGA-BoardlessBench
 fbb lab ./plugins/gridaligner-fbb/scenario/01_lens_mesh_rectify
 ```
+- **DMA バッファ (`u-dma-buf`) とキャッシュ同期検証**: `src_mem`（`/dev/udmabuf0`）および `dst_mem`（`/dev/udmabuf1`）は Linux `ikwzm,u-dma-buf`（`sync-mode = <1>`、非 `O_SYNC` オープン + `mmap`）として定義されており、`main.c` が転送ごとに `sync_for_device`（`DMA_TO_DEVICE`）・`sync_for_cpu`（`DMA_FROM_DEVICE`）を実行します。F-BB の軽量キャッシュ同期検証が有効な状態で、バッチ検証（Test 1〜9）および対話再生ともに `[UDMABUF_CACHE_VIOLATION]` ゼロであることを確認しています。
 - **事前歪み済み組み込みカメラ素材（樽型歪み `k1 = -0.12`）**:
   - `main.c` 実行時の歪み生成は廃止しており、`assets/` 配下の事前歪み済み素材（`builtin_checker.bmp` / `builtin_drive.rle`：`0..15` チェッカーボード、`16..63` 同一歪みの車載動画）をそのまま `src_mem` へ読み込みます（`scripts/bake_builtin_assets.py` でオフライン生成）。
   - そのため、`Original (Bypass)` で **歪んだ元カメラ映像** が表示され、RTL 側で `k1 = -0.12`（`K1_Q16 = -7864`、起動時既定値）または `Auto-Detect`（`9×9` メッシュ単独補正）を適用すると **真っ直ぐな格子・道路映像へ復元**されます。
