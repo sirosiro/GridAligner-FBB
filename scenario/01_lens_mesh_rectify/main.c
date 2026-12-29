@@ -76,7 +76,7 @@
 #define DMA_FROM_DEVICE   2u
 #define UDMABUF_SRC_DEV   "udmabuf0"
 #define UDMABUF_DST_DEV   "udmabuf1"
-#define EVDEV_TOUCH_PATH  "/dev/input/event0"
+#define EVDEV_MAX_PROBE   16
 
 static uint32_t g_src_phys = 0u;
 static uint32_t g_dst_phys = 0u;
@@ -121,11 +121,13 @@ static void handle_sig(int sig) {
 }
 
 static inline uint32_t mmio_read(volatile uint32_t *base, uint32_t offset) {
+    __sync_synchronize();
     return base[offset / 4u];
 }
 
 static inline void mmio_write(volatile uint32_t *base, uint32_t offset, uint32_t value) {
     base[offset / 4u] = value;
+    __sync_synchronize();
 }
 
 /* Quarter-wave Q1.10 sine table matching vfpga_top.v bit-for-bit */
@@ -827,6 +829,40 @@ static int setup_uart_console(void) {
     return fd;
 }
 
+static bool evdev_test_bit(const unsigned char *bits, size_t len, unsigned int bit) {
+    size_t byte_idx = bit / 8u;
+    if (byte_idx >= len) return false;
+    return (bits[byte_idx] & (1u << (bit % 8u))) != 0;
+}
+
+static int open_evdev_touch(char *out_path, size_t out_sz) {
+    for (int i = 0; i < EVDEV_MAX_PROBE; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK);
+        if (fd < 0) continue;
+
+        unsigned char ev_bits[(EV_MAX / 8) + 1] = {0};
+        unsigned char key_bits[(KEY_MAX / 8) + 1] = {0};
+        unsigned char abs_bits[(ABS_MAX / 8) + 1] = {0};
+        if (ioctl(fd, EVIOCGBIT(0, sizeof(ev_bits)), ev_bits) >= 0 &&
+            ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(key_bits)), key_bits) >= 0 &&
+            ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) >= 0 &&
+            evdev_test_bit(ev_bits, sizeof(ev_bits), EV_KEY) &&
+            evdev_test_bit(ev_bits, sizeof(ev_bits), EV_ABS) &&
+            evdev_test_bit(key_bits, sizeof(key_bits), BTN_TOUCH) &&
+            evdev_test_bit(abs_bits, sizeof(abs_bits), ABS_X) &&
+            evdev_test_bit(abs_bits, sizeof(abs_bits), ABS_Y)) {
+            if (out_path && out_sz > 0) {
+                snprintf(out_path, out_sz, "%s", path);
+            }
+            return fd;
+        }
+        close(fd);
+    }
+    return -1;
+}
+
 static int scale_evdev_axis(int raw, int min_v, int max_v, int dst_size) {
     if (max_v <= min_v) return (raw < 0) ? 0 : (raw >= dst_size ? dst_size - 1 : raw);
     int64_t clamped = raw;
@@ -967,7 +1003,8 @@ int main(int argc, char **argv) {
         uint32_t video_tick = 0u;
         bool prev_video = false;
         uint32_t last_src_seq = mmio_read(ctrl, CTRL_SRC_SEQ);
-        int ev_fd = open(EVDEV_TOUCH_PATH, O_RDONLY | O_NONBLOCK);
+        char ev_path[64] = {0};
+        int ev_fd = open_evdev_touch(ev_path, sizeof(ev_path));
         int ev_x = 128;
         int ev_y = 128;
         int ev_x_min = 0, ev_x_max = IMG_W - 1;
@@ -985,7 +1022,7 @@ int main(int argc, char **argv) {
                 ev_y_max = ay.maximum;
             }
             printf("  Touch Input : %s (Linux evdev ABS=[%d..%d]x[%d..%d] -> GUIDE_XY)\n",
-                   EVDEV_TOUCH_PATH, ev_x_min, ev_x_max, ev_y_min, ev_y_max);
+                   ev_path, ev_x_min, ev_x_max, ev_y_min, ev_y_max);
         }
 
         while (g_running) {
