@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/input.h>
@@ -11,21 +12,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <termios.h>
 #include <unistd.h>
 
-/* Hardware Address Map (matching config.dts) */
-#define GPIO_BASE    0x40004000u
-#define GPIO_SIZE    0x1000u
-#define DMA_BASE     0x40005000u
-#define DMA_SIZE     0x1000u
-#define CTRL_BASE    0x40007000u
-#define CTRL_SIZE    0x1000u
-#define SRC_MEM_BASE 0x40010000u
-#define SRC_MEM_SIZE 0x40000u
-#define DST_MEM_BASE 0x40050000u
-#define DST_MEM_SIZE 0x40000u
+/* UIO / u-dma-buf Device Names (discovered dynamically via sysfs) */
+#define UIO_GPIO_NAME  "gpio0"
+#define UIO_DMA_NAME   "axi_dma0"
+#define UIO_CTRL_NAME  "align_ctrl0"
 
 /* align_ctrl0 Register Offsets (matching config.gtr) */
 #define CTRL_K1_Q16    0x00u
@@ -83,8 +78,10 @@
 #define UDMABUF_DST_DEV   "udmabuf1"
 #define EVDEV_TOUCH_PATH  "/dev/input/event0"
 
-static uint32_t g_src_phys = SRC_MEM_BASE;
-static uint32_t g_dst_phys = DST_MEM_BASE;
+static uint32_t g_src_phys = 0u;
+static uint32_t g_dst_phys = 0u;
+static size_t   g_src_size = 0u;
+static size_t   g_dst_size = 0u;
 
 #define IMG_W      256
 #define IMG_H      256
@@ -561,7 +558,55 @@ static int udmabuf_sync(const char *dev, uint64_t offset, uint64_t size, uint64_
     return write_sysfs_u64(p, 1);
 }
 
-static volatile uint32_t *map_udmabuf_region(const char *dev_name, uint32_t expected_size, uint32_t *out_phys) {
+static int read_sysfs_str(const char *path, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return -1;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, out, out_sz - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    out[n] = '\0';
+    while (n > 0 && (out[n - 1] == '\n' || out[n - 1] == '\r' || out[n - 1] == ' ')) {
+        out[--n] = '\0';
+    }
+    return 0;
+}
+
+static volatile uint32_t *open_and_map_uio(const char *target_name, size_t *out_size, int *out_fd) {
+    DIR *dir = opendir("/sys/class/uio");
+    if (!dir) return NULL;
+    struct dirent *ent;
+    char p[256], name[128], dev_path[256];
+    volatile uint32_t *mapped = NULL;
+    while ((ent = readdir(dir)) != NULL) {
+        if (strncmp(ent->d_name, "uio", 3) != 0) continue;
+        snprintf(p, sizeof(p), "/sys/class/uio/%s/name", ent->d_name);
+        if (read_sysfs_str(p, name, sizeof(name)) != 0) continue;
+        if (strcmp(name, target_name) != 0) continue;
+
+        uint64_t map_sz = 0;
+        snprintf(p, sizeof(p), "/sys/class/uio/%s/maps/map0/size", ent->d_name);
+        if (read_sysfs_u64(p, &map_sz) != 0 || map_sz == 0) break;
+
+        snprintf(dev_path, sizeof(dev_path), "/dev/%s", ent->d_name);
+        int fd = open(dev_path, O_RDWR);
+        if (fd < 0) break;
+        void *ptr = mmap(NULL, (size_t)map_sz, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (ptr == MAP_FAILED) {
+            close(fd);
+            break;
+        }
+        if (out_size) *out_size = (size_t)map_sz;
+        if (out_fd) *out_fd = fd;
+        else close(fd);
+        mapped = (volatile uint32_t *)ptr;
+        break;
+    }
+    closedir(dir);
+    return mapped;
+}
+
+static volatile uint32_t *map_udmabuf_region(const char *dev_name, uint32_t expected_size, uint32_t *out_phys, size_t *out_size) {
     char p[256];
     uint64_t phys = 0, sz = 0;
     snprintf(p, sizeof(p), "/sys/class/u-dma-buf/%s/phys_addr", dev_name);
@@ -576,6 +621,7 @@ static volatile uint32_t *map_udmabuf_region(const char *dev_name, uint32_t expe
     close(fd);
     if (ptr == MAP_FAILED) return NULL;
     if (out_phys) *out_phys = (uint32_t)phys;
+    if (out_size) *out_size = (size_t)sz;
     return (volatile uint32_t *)ptr;
 }
 
@@ -652,7 +698,7 @@ static bool run_rectify_frame_ex(volatile uint32_t *dma, volatile uint32_t *ctrl
             (void)bump_src_seq(ctrl);
         }
     }
-    memset((void *)dst, 0, IMG_BYTES);
+    /* Avoid CPU memset(dst, 0, ...) before S2MM: dirty cache lines can overwrite DMA output on write-back ARM caches */
     __sync_synchronize();
     if (udmabuf_sync(UDMABUF_SRC_DEV, 0, IMG_BYTES, DMA_TO_DEVICE, false) != 0) return false;
 
@@ -781,9 +827,12 @@ static int setup_uart_console(void) {
     return fd;
 }
 
-static void *map_region(int fd, off_t phys_addr, size_t size) {
-    void *ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, phys_addr);
-    return (ptr == MAP_FAILED) ? NULL : ptr;
+static int scale_evdev_axis(int raw, int min_v, int max_v, int dst_size) {
+    if (max_v <= min_v) return (raw < 0) ? 0 : (raw >= dst_size ? dst_size - 1 : raw);
+    int64_t clamped = raw;
+    if (clamped < min_v) clamped = min_v;
+    if (clamped > max_v) clamped = max_v;
+    return (int)((clamped - min_v) * (int64_t)(dst_size - 1) / (int64_t)(max_v - min_v));
 }
 
 int main(int argc, char **argv) {
@@ -795,24 +844,39 @@ int main(int argc, char **argv) {
     signal(SIGTERM, handle_sig);
 
     int uart_fd = batch_mode ? -1 : setup_uart_console();
-    int mem_fd = open("/dev/mem", O_RDWR | O_SYNC);
-    if (mem_fd < 0) { perror("open(/dev/mem)"); return 1; }
+    size_t gpio_size = 0, dma_size = 0, ctrl_size = 0;
+    int gpio_fd = -1, dma_fd = -1, ctrl_fd = -1;
 
-    volatile uint32_t *src  = map_udmabuf_region(UDMABUF_SRC_DEV, IMG_BYTES, &g_src_phys);
-    volatile uint32_t *dst  = map_udmabuf_region(UDMABUF_DST_DEV, IMG_BYTES, &g_dst_phys);
-    volatile uint32_t *gpio = (volatile uint32_t *)map_region(mem_fd, GPIO_BASE, GPIO_SIZE);
-    volatile uint32_t *dma  = (volatile uint32_t *)map_region(mem_fd, DMA_BASE, DMA_SIZE);
-    volatile uint32_t *ctrl = (volatile uint32_t *)map_region(mem_fd, CTRL_BASE, CTRL_SIZE);
+    volatile uint32_t *src  = map_udmabuf_region(UDMABUF_SRC_DEV, IMG_BYTES, &g_src_phys, &g_src_size);
+    volatile uint32_t *dst  = map_udmabuf_region(UDMABUF_DST_DEV, IMG_BYTES, &g_dst_phys, &g_dst_size);
+    volatile uint32_t *gpio = open_and_map_uio(UIO_GPIO_NAME, &gpio_size, &gpio_fd);
+    volatile uint32_t *dma  = open_and_map_uio(UIO_DMA_NAME,  &dma_size,  &dma_fd);
+    volatile uint32_t *ctrl = open_and_map_uio(UIO_CTRL_NAME, &ctrl_size, &ctrl_fd);
     if (!src || !gpio || !dma || !ctrl || !dst) {
-        fprintf(stderr, "Failed to mmap virtual FPGA / u-dma-buf regions\n");
-        close(mem_fd);
+        fprintf(stderr, "Failed to discover/mmap UIO or u-dma-buf regions\n");
+        if (src)  munmap((void *)src, g_src_size);
+        if (dst)  munmap((void *)dst, g_dst_size);
+        if (gpio) munmap((void *)gpio, gpio_size);
+        if (dma)  munmap((void *)dma, dma_size);
+        if (ctrl) munmap((void *)ctrl, ctrl_size);
+        if (gpio_fd >= 0) close(gpio_fd);
+        if (dma_fd >= 0)  close(dma_fd);
+        if (ctrl_fd >= 0) close(ctrl_fd);
+        if (uart_fd >= 0) close(uart_fd);
         return 1;
     }
 
-    int uio_fd = open("/dev/uio0", O_RDWR);
+    int uio_fd = dma_fd;
     if (!load_gar1_clip(BUILTIN_VIDEO_PATH, &g_builtin_clip)) {
-        if (uio_fd >= 0) close(uio_fd);
-        close(mem_fd);
+        munmap((void *)src, g_src_size);
+        munmap((void *)dst, g_dst_size);
+        munmap((void *)gpio, gpio_size);
+        munmap((void *)dma, dma_size);
+        munmap((void *)ctrl, ctrl_size);
+        if (gpio_fd >= 0) close(gpio_fd);
+        if (dma_fd >= 0)  close(dma_fd);
+        if (ctrl_fd >= 0) close(ctrl_fd);
+        if (uart_fd >= 0) close(uart_fd);
         return 1;
     }
     mmio_write(gpio, 0x04u, 0xFFFFFFFFu); /* All GPIO pins as inputs */
@@ -906,10 +970,22 @@ int main(int argc, char **argv) {
         int ev_fd = open(EVDEV_TOUCH_PATH, O_RDONLY | O_NONBLOCK);
         int ev_x = 128;
         int ev_y = 128;
+        int ev_x_min = 0, ev_x_max = IMG_W - 1;
+        int ev_y_min = 0, ev_y_max = IMG_H - 1;
         bool ev_dirty = false;
 
         if (ev_fd >= 0) {
-            printf("  Touch Input : %s (Linux evdev -> GUIDE_XY)\n", EVDEV_TOUCH_PATH);
+            struct input_absinfo ax = {0}, ay = {0};
+            if (ioctl(ev_fd, EVIOCGABS(ABS_X), &ax) == 0 && ax.maximum > ax.minimum) {
+                ev_x_min = ax.minimum;
+                ev_x_max = ax.maximum;
+            }
+            if (ioctl(ev_fd, EVIOCGABS(ABS_Y), &ay) == 0 && ay.maximum > ay.minimum) {
+                ev_y_min = ay.minimum;
+                ev_y_max = ay.maximum;
+            }
+            printf("  Touch Input : %s (Linux evdev ABS=[%d..%d]x[%d..%d] -> GUIDE_XY)\n",
+                   EVDEV_TOUCH_PATH, ev_x_min, ev_x_max, ev_y_min, ev_y_max);
         }
 
         while (g_running) {
@@ -917,10 +993,10 @@ int main(int argc, char **argv) {
                 struct input_event ev;
                 while (read(ev_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
                     if (ev.type == EV_ABS && ev.code == ABS_X) {
-                        ev_x = (ev.value < 0) ? 0 : (ev.value >= IMG_W ? IMG_W - 1 : ev.value);
+                        ev_x = scale_evdev_axis(ev.value, ev_x_min, ev_x_max, IMG_W);
                         ev_dirty = true;
                     } else if (ev.type == EV_ABS && ev.code == ABS_Y) {
-                        ev_y = (ev.value < 0) ? 0 : (ev.value >= IMG_H ? IMG_H - 1 : ev.value);
+                        ev_y = scale_evdev_axis(ev.value, ev_y_min, ev_y_max, IMG_H);
                         ev_dirty = true;
                     } else if (ev.type == EV_SYN && ev.code == SYN_REPORT && ev_dirty) {
                         ev_dirty = false;
@@ -1014,14 +1090,15 @@ int main(int argc, char **argv) {
         if (ev_fd >= 0) close(ev_fd);
     }
 
-    if (uio_fd >= 0) close(uio_fd);
     free_gar1_clip(&g_builtin_clip);
-    munmap((void *)src, SRC_MEM_SIZE);
-    munmap((void *)gpio, GPIO_SIZE);
-    munmap((void *)dma, DMA_SIZE);
-    munmap((void *)ctrl, CTRL_SIZE);
-    munmap((void *)dst, DST_MEM_SIZE);
-    close(mem_fd);
+    munmap((void *)src, g_src_size);
+    munmap((void *)gpio, gpio_size);
+    munmap((void *)dma, dma_size);
+    munmap((void *)ctrl, ctrl_size);
+    munmap((void *)dst, g_dst_size);
+    if (gpio_fd >= 0) close(gpio_fd);
+    if (dma_fd >= 0)  close(dma_fd);
+    if (ctrl_fd >= 0) close(ctrl_fd);
     if (uart_fd >= 0) close(uart_fd);
     return exit_code;
 }
