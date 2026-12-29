@@ -39,6 +39,12 @@
 #ifndef FBB_DEV_PATH_UDMABUF_1_0
 #define FBB_DEV_PATH_UDMABUF_1_0 FBB_DEV_PATH_UDMABUF_1
 #endif
+#ifndef FBB_DEV_PATH_TOUCHSCREEN
+#define FBB_DEV_PATH_TOUCHSCREEN "/dev/input/event0"
+#endif
+#ifndef FBB_DEV_PATH_TOUCHSCREEN_0
+#define FBB_DEV_PATH_TOUCHSCREEN_0 FBB_DEV_PATH_TOUCHSCREEN
+#endif
 #ifndef FBB_DEV_PATH_GPIO0
 #define FBB_DEV_PATH_GPIO0 "/dev/uio1"
 #endif
@@ -74,5 +80,11 @@
 #endif
 #ifndef FBB_DEV_PATH_DST_MEM_0
 #define FBB_DEV_PATH_DST_MEM_0 FBB_DEV_PATH_DST_MEM
+#endif
+#ifndef FBB_DEV_PATH_TOUCH0
+#define FBB_DEV_PATH_TOUCH0 "/dev/input/event0"
+#endif
+#ifndef FBB_DEV_PATH_TOUCH0_0
+#define FBB_DEV_PATH_TOUCH0_0 FBB_DEV_PATH_TOUCH0
 #endif
 #endif

@@ -20,6 +20,7 @@ F-BB コア（`FPGA-BoardlessBench`）への具象名混入・改変はゼロを
 | `align_ctrl0` | `0x40007000` | `0x1000` | 制御レジスタ + `9×9` メッシュ配列 (`/dev/uio4`) |
 | `src_mem` | `0x40010000` | `0x40000` | 入力フレームバッファ (`256×256` XRGB32 = 256 KiB, `ikwzm,u-dma-buf`, `/dev/udmabuf0`, `sync-mode = <1>`) |
 | `dst_mem` | `0x40050000` | `0x40000` | 出力フレームバッファ (`256×256` XRGB32 = 256 KiB, `ikwzm,u-dma-buf`, `/dev/udmabuf1`, `sync-mode = <1>`) |
+| `touch0` | *(MMIO なし)* | — | タッチ座標入力デバイス (`linux,evdev-touch`, `/dev/input/event0`, `256×256`、PS FW が直接 `read()`) |
 
 ## 4. レジスタマップ (`align_ctrl0 @ 0x40007000`)
 | オフセット | 名称 | 型 | 説明 |
@@ -90,7 +91,7 @@ flowchart LR
   - **HDMI Output (`hdmiOutput`)**: RTL 適用後の `After` 画像（`256×256` 非圧縮 BMP、約 192 KiB）のみを表示して検証に専念する。
 - **PS チェッカーボード自動検出ヘルパー (`scripts/detect_checkerboard.py`)**:
   - 標準ライブラリのみで動作する CLI ツール。24bit BMP から `7×7` 内部交点を検出し、重心補正付き Q1.10 `9×9` メッシュ JSON 出力および SHM への直接書き込みに対応する。
-- **制御 / 転送の境界（Level 1 と Level 2）**: PG021 AXI DMA レジスタ制御（`MM2S_*` / `S2MM_*`）は F-BB 側の C++ 機能モデル（`process_simple_axi_dma_stream()`）で実装し、`s_axis_*` / `m_axis_*` ハンドシェイク（入力側 `s_axis_tready` 1/4 周期ストール含む。S2MM 側 `m_axis_tready` は同期バースト中常時 `1`）と全画素変換は Verilator RTL で実行する。DMA バッファ `src_mem` / `dst_mem` は Linux `u-dma-buf`（`/dev/udmabuf0` / `/dev/udmabuf1`、非 `O_SYNC` オープン + `mmap`）として割り当て、`main.c` が `MM2S` 開始前に `sync_for_device`（`DMA_TO_DEVICE`）、`S2MM` 完了後に `sync_for_cpu`（`DMA_FROM_DEVICE`）を `/sys/class/u-dma-buf/<dev>/` 経由で実行することで、F-BB の軽量キャッシュ同期検証において `[UDMABUF_CACHE_VIOLATION]` ゼロを維持する。なお、DTS ノード名 `src_mem` / `dst_mem` を維持することで、DPPA ペイン（`ga-mesh-pane`）側の `GET /api/shm/read` / `POST /api/shm/write` 契約はそのまま互換動作する。
+- **制御 / 転送の境界（Level 1 と Level 2）**: PG021 AXI DMA レジスタ制御（`MM2S_*` / `S2MM_*`）は F-BB 側の C++ 機能モデル（`process_simple_axi_dma_stream()`）で実装し、`s_axis_*` / `m_axis_*` ハンドシェイク（入力側 `s_axis_tready` 1/4 周期ストール含む。S2MM 側 `m_axis_tready` は同期バースト中常時 `1`）と全画素変換は Verilator RTL で実行する。DMA バッファ `src_mem` / `dst_mem` は Linux `u-dma-buf`（`/dev/udmabuf0` / `/dev/udmabuf1`、非 `O_SYNC` オープン + `mmap`）として割り当て、`main.c` が `MM2S` 開始前に `sync_for_device`（`DMA_TO_DEVICE`）、`S2MM` 完了後に `sync_for_cpu`（`DMA_FROM_DEVICE`）を `/sys/class/u-dma-buf/<dev>/` 経由で実行することで、F-BB の軽量キャッシュ同期検証において `[UDMABUF_CACHE_VIOLATION]` ゼロを維持する。タッチ座標入力は Linux `evdev`（`/dev/input/event0`）を経由して `main.c` が直接 `read()` し、`XOR Guide` 有効時に `GUIDE_XY`（`0x34`）へ書き込む実機透過構成とする（旧 DPPA `hdmiPointer` 経由は廃止）。なお、DTS ノード名 `src_mem` / `dst_mem` を維持することで、DPPA ペイン（`ga-mesh-pane`）側の `GET /api/shm/read` / `POST /api/shm/write` 契約はそのまま互換動作する。
 
 ## 6. フェーズ計画
 - **Phase 1（完了）**: `k1/k2/k3` レンズ補正先行 → キーストーン・回転 → モザイク・双線形補間・シャープネス・RGB・XOR ガイド RTL。

@@ -15,7 +15,7 @@ F-BB 本体を改変することなく、`fbb plugin link` と DPPA 動的ペイ
 ---
 
 ## 実行環境と前提
-- **Linux / Docker 必須**: 本プラグインの FW（`main.c`）は `/dev/mem`・`/dev/uio0`・`/dev/udmabuf0`・`/dev/udmabuf1`・`/sys/class/u-dma-buf/*`・`/dev/ttyPS0` を使用するため、Linux 環境または **F-BB の Docker（Dev Container）内** で実行してください（macOS ネイティブ上では `linux/i2c-dev.h` 不在によりビルドできません）。
+- **Linux / Docker 必須**: 本プラグインの FW（`main.c`）は `/dev/mem`・`/dev/uio0`・`/dev/udmabuf0`・`/dev/udmabuf1`・`/sys/class/u-dma-buf/*`・`/dev/input/event0`・`/dev/ttyPS0` を使用するため、Linux 環境または **F-BB の Docker（Dev Container）内** で実行してください（macOS ネイティブ上では `linux/i2c-dev.h` 不在によりビルドできません）。
 - **Level 1 / Level 2 境界 & `u-dma-buf` 同期**: PG021 AXI DMA レジスタ／IRQ 制御は F-BB の C++ 機能モデル（`process_simple_axi_dma_stream()`）で再現し、全段の画素変換（`9×9` メッシュ・非破壊バイパス含む）および AXI4-Stream ハンドシェイクは Verilator 上の Verilog RTL（`vfpga_top.v`）で実行します。入出力フレームバッファ（`src_mem` / `dst_mem`）は Linux `u-dma-buf`（`/dev/udmabuf0` / `/dev/udmabuf1`、非 `O_SYNC`）経由でマップし、`MM2S` 前に `sync_for_device`（`DMA_TO_DEVICE`）、`S2MM` 後に `sync_for_cpu`（`DMA_FROM_DEVICE`）を実行します。
 - **`run.sh` のパス解決**: `FBB_ROOT` 環境変数で F-BB ルートを指定できます（既定値: `/workspaces/FPGA-BoardlessBench`）。
 
@@ -52,7 +52,7 @@ fbb lab ./plugins/gridaligner-fbb/scenario/01_lens_mesh_rectify
   - **`Load Media`（静止画・動画対応）**: `image/*` および外部動画（`.mp4` / `.webm` / `.mov` 等）を読み込み、`16:9` 等の非正方形メディアは縦横比を維持して全画角を収める **`Fit`（レターボックス）** で `256×256` 化。`Built-in` ボタンで事前歪み済みの組み込み動画 `builtin_drive.rle` へ復帰。
   - **下端全幅フレーム／時間選択スライダー**: 動画ソース表示時（組み込み `builtin_drive.rle` または外部動画）のみ表示し、静止画時は非表示。`GPIO B6 = OFF` では `Mesh Editor` と `HDMI Output` の両方に同一フレームを表示。
   - **外部動画再生（`GPIO B6 = ON`）**: 作業バッファ再利用・インライン `Web Worker`（50 ms 周期）で約 `20 fps` 転送し、`HDMI Output` のみ動画再生・`Mesh Editor` は直前の校正フレームを固定表示（スライダーは無効化）。音声は F-BB 標準 `HDMI Output` の汎用 `Audio: OFF / ON` トグルに連動。
-- **`ga-control-pane`** (`GridAligner Controls`): `k1` / `k2` / `k3`（`0.0001` 刻み）、`Keystone X/Y`、`Rotation`、`RGB Offset R/G/B`、`Sharpness / Blur`、`Mosaic`、`Bilinear`、`XOR Guide`（`GUIDE_XY @ 0x34` による目盛り付き中心移動・`HDMI Output` の `Touch: ON` 連動・中心リセット付き）、`Filters: ON` / `Original (Bypass)`、`Reset All`（読み込んだ外部画像 `FLAG_EXT_SRC` を保持）。
+- **`ga-control-pane`** (`GridAligner Controls`): `k1` / `k2` / `k3`（`0.0001` 刻み）、`Keystone X/Y`、`Rotation`、`RGB Offset R/G/B`、`Sharpness / Blur`、`Mosaic`、`Bilinear`、`XOR Guide`（`GUIDE_XY @ 0x34` による目盛り付き中心表示・中心リセット付き。`HDMI Output` の `Touch: ON` クリック／ドラッグは Linux `evdev` `/dev/input/event0` 経由で `main.c` が受け取って `GUIDE_XY` へ反映）、`Filters: ON` / `Original (Bypass)`、`Reset All`（読み込んだ外部画像 `FLAG_EXT_SRC` を保持）。
 
 ## 組み込み事前歪み素材
 - `scenario/01_lens_mesh_rectify/assets/builtin_checker.bmp`: バレル歪み（`k1 = -0.12`）が焼き込まれた `256×256` 24bit BMP。

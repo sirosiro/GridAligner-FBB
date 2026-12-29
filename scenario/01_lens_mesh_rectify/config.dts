@@ -58,4 +58,12 @@
         sync-mode = <1>;
         label = "/dev/udmabuf1";
     };
+
+    /* Touch Input Device via Linux evdev (/dev/input/event0) */
+    touch0: touchscreen@0 {
+        compatible = "linux,evdev-touch";
+        label = "/dev/input/event0";
+        touchscreen-size-x = <256>;
+        touchscreen-size-y = <256>;
+    };
 };

@@ -3,6 +3,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/input.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -80,6 +81,7 @@
 #define DMA_FROM_DEVICE   2u
 #define UDMABUF_SRC_DEV   "udmabuf0"
 #define UDMABUF_DST_DEV   "udmabuf1"
+#define EVDEV_TOUCH_PATH  "/dev/input/event0"
 
 static uint32_t g_src_phys = SRC_MEM_BASE;
 static uint32_t g_dst_phys = DST_MEM_BASE;
@@ -901,8 +903,34 @@ int main(int argc, char **argv) {
         uint32_t video_tick = 0u;
         bool prev_video = false;
         uint32_t last_src_seq = mmio_read(ctrl, CTRL_SRC_SEQ);
+        int ev_fd = open(EVDEV_TOUCH_PATH, O_RDONLY | O_NONBLOCK);
+        int ev_x = 128;
+        int ev_y = 128;
+        bool ev_dirty = false;
+
+        if (ev_fd >= 0) {
+            printf("  Touch Input : %s (Linux evdev -> GUIDE_XY)\n", EVDEV_TOUCH_PATH);
+        }
 
         while (g_running) {
+            if (ev_fd >= 0) {
+                struct input_event ev;
+                while (read(ev_fd, &ev, sizeof(ev)) == (ssize_t)sizeof(ev)) {
+                    if (ev.type == EV_ABS && ev.code == ABS_X) {
+                        ev_x = (ev.value < 0) ? 0 : (ev.value >= IMG_W ? IMG_W - 1 : ev.value);
+                        ev_dirty = true;
+                    } else if (ev.type == EV_ABS && ev.code == ABS_Y) {
+                        ev_y = (ev.value < 0) ? 0 : (ev.value >= IMG_H ? IMG_H - 1 : ev.value);
+                        ev_dirty = true;
+                    } else if (ev.type == EV_SYN && ev.code == SYN_REPORT && ev_dirty) {
+                        ev_dirty = false;
+                        if (mmio_read(ctrl, CTRL_FLAGS) & FLAG_XOR_GUIDE) {
+                            mmio_write(ctrl, CTRL_GUIDE_XY, ((uint32_t)ev_y << 16) | (uint32_t)ev_x);
+                        }
+                    }
+                }
+            }
+
             uint32_t cur_g = mmio_read(gpio, 0x00u);
             uint32_t rising = cur_g & ~prev_gpio;
             bool video_on = (cur_g & (1u << 6)) != 0u;
@@ -983,6 +1011,7 @@ int main(int argc, char **argv) {
             }
             usleep(video_on ? 8000 : 50000);
         }
+        if (ev_fd >= 0) close(ev_fd);
     }
 
     if (uio_fd >= 0) close(uio_fd);

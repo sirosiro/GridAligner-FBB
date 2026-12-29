@@ -20,10 +20,9 @@ function readSigned32(regMap, name, fallback = 0) {
 
 export default function GridAlignerControlPane() {
   const React = window.React || window.FBB?.React;
-  const { useState, useEffect, useRef } = window.FBB?.hooks || React;
+  const { useState, useEffect } = window.FBB?.hooks || React;
   const dashboard = window.FBB?.useDashboard ? window.FBB.useDashboard() : null;
   const socket = dashboard?.socket;
-  const hdmiPointer = dashboard?.hdmiPointer || null;
   const regsCtx = window.FBB?.useRegisters ? window.FBB.useRegisters() : null;
   const rawRegs = regsCtx?.effectiveRegisters || regsCtx?.registers || dashboard?.registers || [];
 
@@ -52,8 +51,6 @@ export default function GridAlignerControlPane() {
   const [mosaic, setMosaic] = useState(0);
   const [guideX, setGuideX] = useState(128);
   const [guideY, setGuideY] = useState(128);
-  const lastPointerTsRef = useRef(0);
-  const lastGuideEmitRef = useRef(0);
 
   // Keep UI synchronized with backend SHM registers (Single Source of Truth on reload & Time-Travel)
   useEffect(() => {
@@ -88,21 +85,6 @@ export default function GridAlignerControlPane() {
     alignRegs.MOSAIC?.decimal,
     alignRegs.GUIDE_XY?.decimal
   ]);
-
-  // Move XOR Guide center when user clicks/drags on HDMI Output (Touch: ON)
-  useEffect(() => {
-    if (!hdmiPointer || !hdmiPointer.ts || hdmiPointer.ts === lastPointerTsRef.current) return;
-    if ((flags & FLAG_XOR_GUIDE) === 0) return;
-    lastPointerTsRef.current = hdmiPointer.ts;
-    const now = Date.now();
-    if (hdmiPointer.type === 'move' && now - lastGuideEmitRef.current < 40) return;
-    lastGuideEmitRef.current = now;
-    const gx = Math.max(0, Math.min(255, Math.round(hdmiPointer.x)));
-    const gy = Math.max(0, Math.min(255, Math.round(hdmiPointer.y)));
-    setGuideX(gx);
-    setGuideY(gy);
-    writeReg('GUIDE_XY', ((gy << 16) | gx) >>> 0);
-  }, [hdmiPointer?.ts, hdmiPointer?.x, hdmiPointer?.y, hdmiPointer?.type, flags]);
 
   const writeRegs = (regObj) => {
     if (!socket || !socket.emit) return;
