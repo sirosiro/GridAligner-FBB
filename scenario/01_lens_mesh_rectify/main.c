@@ -578,7 +578,7 @@ static volatile uint32_t *open_and_map_uio(const char *target_name, size_t *out_
     DIR *dir = opendir("/sys/class/uio");
     if (!dir) return NULL;
     struct dirent *ent;
-    char p[256], name[128], dev_path[256];
+    char p[320], name[128], dev_path[320];
     volatile uint32_t *mapped = NULL;
     while ((ent = readdir(dir)) != NULL) {
         if (strncmp(ent->d_name, "uio", 3) != 0) continue;
